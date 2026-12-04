@@ -2406,31 +2406,49 @@ fn apply_dark_theme(ctx: &egui::Context) {
 /// Find and load a TrueType/TTC CJK font on Linux/NixOS (skipping CFF2 OpenType fonts).
 fn install_cjk_fonts(ctx: &egui::Context) {
     let mut candidates: Vec<PathBuf> = Vec::new();
+    // 1. Highest priority: bundled/configured TrueType CJK font (set by Nix package wrapper)
+    if let Ok(env_font) = std::env::var("PICO_CONNECT_CJK_FONT") {
+        let p = PathBuf::from(env_font.trim());
+        if p.exists() {
+            candidates.push(p);
+        }
+    }
+    // 2. Fallback: system fontconfig lookup + common TrueType CJK locations
     if let Ok(out) = Command::new("fc-list")
         .args([":lang=zh", "-f", "%{file}\n"])
         .output()
     {
         if out.status.success() {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                let p = PathBuf::from(line.trim());
-                if p.exists() {
-                    candidates.push(p);
+            let mut fc_fonts: Vec<PathBuf> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(|l| PathBuf::from(l.trim()))
+                .filter(|p| p.exists())
+                .collect();
+            fc_fonts.sort_by_key(|p| {
+                let s = p.to_string_lossy().to_lowercase();
+                if s.contains("wqy") || s.contains("microhei") {
+                    0
+                } else if s.contains("sarasa") || s.contains("droidsansfallback") {
+                    1
+                } else if s.ends_with(".ttf") {
+                    2
+                } else {
+                    3
                 }
-            }
+            });
+            candidates.extend(fc_fonts);
         }
     }
-    candidates.sort_by_key(|p| {
-        let s = p.to_string_lossy().to_lowercase();
-        if s.contains("wqy") || s.contains("microhei") {
-            0
-        } else if s.contains("droidsansfallback") {
-            1
-        } else if s.ends_with(".ttf") {
-            2
-        } else {
-            3
+    for fallback in [
+        "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+    ] {
+        let p = PathBuf::from(fallback);
+        if p.exists() {
+            candidates.push(p);
         }
-    });
+    }
 
     for path in candidates {
         let Ok(bytes) = std::fs::read(&path) else {

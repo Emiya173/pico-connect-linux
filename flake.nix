@@ -100,6 +100,7 @@
             for bin in pico-connect-linux pico-connect-gui; do
               wrapProgram "$out/bin/$bin" \
                 --set PICO_CONNECT_DRIVER_DIR "$out/share/pico-connect-linux" \
+                --set PICO_CONNECT_CJK_FONT "${pkgs'.wqy_microhei}/share/fonts/truetype/wqy-microhei.ttc" \
                 --prefix LD_LIBRARY_PATH : "/run/opengl-driver/lib:${lib.makeLibraryPath guiLibs}" \
                 --prefix PATH : "${lib.makeBinPath runtimeBins}"
             done
