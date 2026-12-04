@@ -196,7 +196,7 @@ pub fn make_event_message<M: prost::Message>(event_type: &str, msg: &M) -> ps_rp
 pub fn ok_result() -> Option<ps_rpc::Result> {
     Some(ps_rpc::Result {
         result_code: 0,
-        description: "success".to_string(),
+        description: "Success".to_string(),
     })
 }
 

@@ -1,6 +1,7 @@
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use bytes::Bytes;
 use prost::Message;
 use tokio::net::{TcpListener, TcpStream};
 
@@ -11,9 +12,10 @@ use pico_connect_linux::proto::ps_rpc::pico_connect::{
     ChangeHalfFrameRateFlagEvent, ConnectToExternalDeviceRequest, ConnectToExternalDeviceResponse,
     GetSteamVrStateRequest, GetSteamVrStateResponse, InitializeSteamVrDriverRequest,
     InitializeSteamVrDriverResponse, PchActiveEvent, PchEnableEvent, PicoConnectStateType,
-    SetStreamingSessionParamRequest, StartDisplayDetectRequest, StartDisplayDetectResponse,
-    StartDisplayStreamingRequest, StartDisplayStreamingResponse, StartSteamVrStreamingRequest,
-    StartSteamVrStreamingResponse, SteamVrState, StreamingContentType,
+    ResetConnectPermissionEvent, SetStreamingSessionParamRequest, StartDisplayDetectRequest,
+    StartDisplayDetectResponse, StartDisplayStreamingRequest, StartDisplayStreamingResponse,
+    StartSteamVrStreamingRequest, StartSteamVrStreamingResponse, SteamVrState,
+    StreamingContentType,
 };
 use pico_connect_linux::proto::ps_rpc::video_codec_config::VideoCodecType;
 use pico_connect_linux::proto::ps_rpc::{
@@ -217,7 +219,60 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
     assert_eq!(cs.t1_us, 999_000);
     assert!(cs.t2_us > 0 && cs.t3_us >= cs.t2_us);
 
-    // 3. Switch channel: ApplyConnectPermission + ConnectToExternalDevice
+    // 2b. Channel 0: HMD allocates its remote PICOConnect switch channel (1), just like live swan.
+    // PC MUST reply Result("Success") AND immediately send raw ResetConnectPermissionEvent on ch 1!
+    let hmd_alloc_em = make_event_message(
+        event_types::ALLOCATE_SWITCH_CHANNEL,
+        &AllocateSwitchChannelEvent {
+            switch_type: event_types::SWITCH_TYPE_PICO_CONNECT.into(),
+            channel_id: 1,
+        },
+    );
+    hmd_tx
+        .send(
+            CHANNEL_RPC_MAIN,
+            encode_request_proto(streaming_cmd::PROCESS_SERVICE_REQUEST, 4, &hmd_alloc_em),
+        )
+        .await
+        .unwrap();
+    let mut got_alloc_resp = false;
+    let mut got_reset_perm = false;
+    for _ in 0..2 {
+        let pkt = tokio::time::timeout(Duration::from_secs(3), hmd_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if pkt.channel == CHANNEL_RPC_MAIN {
+            let RpcMessage::Response(resp) = decode_rpc(pkt.payload).unwrap() else {
+                panic!("expected AllocateSwitchChannelEvent Response");
+            };
+            assert_eq!(resp.request_id, 4);
+            let em = EventMessage::decode(resp.body.as_slice()).unwrap();
+            let res = pico_connect_linux::proto::ps_rpc::Result::decode(em.contents.as_slice())
+                .unwrap();
+            assert_eq!(res.result_code, 0);
+            assert_eq!(res.description, "Success");
+            got_alloc_resp = true;
+        } else if pkt.channel == 1 {
+            // Raw ps_rpc::EventMessage (NO 0x20C9 EventServer header!)
+            let em = EventMessage::decode(pkt.payload.as_ref()).unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&em.event_type),
+                event_types::RESET_CONNECT_PERMISSION
+            );
+            let rcp = ResetConnectPermissionEvent::decode(em.contents.as_slice()).unwrap();
+            assert_eq!(rcp.reason.unwrap().result_code, 0x1000_03FD);
+            assert_eq!(
+                rcp.state_type,
+                PicoConnectStateType::KPicoConnectStateIdle as i32
+            );
+            got_reset_perm = true;
+        }
+    }
+    assert!(got_alloc_resp && got_reset_perm);
+
+    // 3. Switch channel (RAW EventMessage, matching SwitchConnectionManager::SendToConnection):
+    // ApplyConnectPermission + ConnectToExternalDevice
     let perm_em = make_event_message(
         event_types::APPLY_CONNECT_PERMISSION_REQ,
         &ApplyConnectPermissionRequest {
@@ -227,18 +282,16 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
         },
     );
     hmd_tx
-        .send(
-            sw_ch,
-            encode_request_proto(event_cmd::REQUEST_EVENT, 10, &perm_em),
-        )
+        .send(sw_ch, Bytes::from(perm_em.encode_to_vec()))
         .await
         .unwrap();
     let pkt = hmd_rx.recv().await.unwrap();
-    assert_eq!(pkt.channel, sw_ch);
-    let RpcMessage::Response(resp) = decode_rpc(pkt.payload).unwrap() else {
-        panic!("expected ApplyConnectPermissionResponse");
-    };
-    let em = EventMessage::decode(resp.body.as_slice()).unwrap();
+    assert_eq!(pkt.channel, 1);
+    let em = EventMessage::decode(pkt.payload.as_ref()).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&em.event_type),
+        event_types::APPLY_CONNECT_PERMISSION_RESP
+    );
     let pr = ApplyConnectPermissionResponse::decode(em.contents.as_slice()).unwrap();
     assert_eq!(pr.result.unwrap().result_code, 0);
     // Still in scanning/permission stage — not connected yet!
@@ -249,17 +302,16 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
         &ConnectToExternalDeviceRequest::default(),
     );
     hmd_tx
-        .send(
-            sw_ch,
-            encode_request_proto(event_cmd::REQUEST_EVENT, 11, &conn_ext_em),
-        )
+        .send(sw_ch, Bytes::from(conn_ext_em.encode_to_vec()))
         .await
         .unwrap();
     let pkt = hmd_rx.recv().await.unwrap();
-    let RpcMessage::Response(resp) = decode_rpc(pkt.payload).unwrap() else {
-        panic!("expected ConnectToExternalDeviceResponse");
-    };
-    let em = EventMessage::decode(resp.body.as_slice()).unwrap();
+    assert_eq!(pkt.channel, 1);
+    let em = EventMessage::decode(pkt.payload.as_ref()).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&em.event_type),
+        event_types::CONNECT_TO_EXTERNAL_DEVICE_RESP
+    );
     let cer = ConnectToExternalDeviceResponse::decode(em.contents.as_slice()).unwrap();
     assert_eq!(
         cer.state_type,
@@ -277,7 +329,7 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
     assert_eq!(cfg_json["general"]["autoKmReverseControl"], true);
     assert_eq!(cfg_json["lab"]["faceTrackingMode"], 3);
 
-    // 4. Desktop Streaming: StartDisplayDetect + StartDisplayStreaming
+    // 4. Desktop Streaming: StartDisplayDetect + StartDisplayStreaming (RAW EventMessage on switch ch)
     let det_em = make_event_message(
         event_types::START_DISPLAY_DETECT_REQ,
         &StartDisplayDetectRequest {
@@ -285,17 +337,15 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
         },
     );
     hmd_tx
-        .send(
-            sw_ch,
-            encode_request_proto(event_cmd::REQUEST_EVENT, 12, &det_em),
-        )
+        .send(sw_ch, Bytes::from(det_em.encode_to_vec()))
         .await
         .unwrap();
     let pkt = hmd_rx.recv().await.unwrap();
-    let RpcMessage::Response(resp) = decode_rpc(pkt.payload).unwrap() else {
-        panic!("expected StartDisplayDetectResponse");
-    };
-    let em = EventMessage::decode(resp.body.as_slice()).unwrap();
+    let em = EventMessage::decode(pkt.payload.as_ref()).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&em.event_type),
+        event_types::START_DISPLAY_DETECT_RESP
+    );
     let dr = StartDisplayDetectResponse::decode(em.contents.as_slice()).unwrap();
     assert!(!dr.display_infos.is_empty());
 
@@ -307,14 +357,11 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
         },
     );
     hmd_tx
-        .send(
-            sw_ch,
-            encode_request_proto(event_cmd::REQUEST_EVENT, 13, &start_desk_em),
-        )
+        .send(sw_ch, Bytes::from(start_desk_em.encode_to_vec()))
         .await
         .unwrap();
 
-    // Expect SetStreamingSessionParamRequest (desktop) + StartDisplayStreamingResponse
+    // Expect SetStreamingSessionParamRequest (desktop) + StartDisplayStreamingResponse (RAW EventMessage)
     let mut got_desktop_param = false;
     let mut got_desktop_resp = false;
     let desk_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -325,28 +372,23 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
             .await
             .unwrap()
             .unwrap();
-        if pkt.channel != sw_ch {
+        if pkt.channel != 1 {
             continue;
         }
-        match decode_rpc(pkt.payload).unwrap() {
-            RpcMessage::Request(req) => {
-                let em = EventMessage::decode(req.body.as_slice()).unwrap();
-                if String::from_utf8_lossy(&em.event_type)
-                    == event_types::SET_STREAMING_SESSION_PARAM_REQ
-                {
-                    let sp = SetStreamingSessionParamRequest::decode(em.contents.as_slice()).unwrap();
-                    assert_eq!(
-                        sp.content_type,
-                        StreamingContentType::KStreamingContentDesktop as i32
-                    );
-                    let param = sp.session_param.unwrap();
-                    assert_eq!(param.video_streams.len(), 1);
-                    assert_eq!(param.audio_streams.len(), 2);
-                    got_desktop_param = true;
-                }
+        let em = EventMessage::decode(pkt.payload.as_ref()).unwrap();
+        match String::from_utf8_lossy(&em.event_type).as_ref() {
+            event_types::SET_STREAMING_SESSION_PARAM_REQ => {
+                let sp = SetStreamingSessionParamRequest::decode(em.contents.as_slice()).unwrap();
+                assert_eq!(
+                    sp.content_type,
+                    StreamingContentType::KStreamingContentDesktop as i32
+                );
+                let param = sp.session_param.unwrap();
+                assert_eq!(param.video_streams.len(), 1);
+                assert_eq!(param.audio_streams.len(), 2);
+                got_desktop_param = true;
             }
-            RpcMessage::Response(resp) if resp.request_id == 13 => {
-                let em = EventMessage::decode(resp.body.as_slice()).unwrap();
+            event_types::START_DISPLAY_STREAMING_RESP => {
                 let r = StartDisplayStreamingResponse::decode(em.contents.as_slice()).unwrap();
                 assert_eq!(r.result.unwrap().result_code, 0);
                 got_desktop_resp = true;
@@ -363,18 +405,14 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
         },
     );
     hmd_tx
-        .send(
-            sw_ch,
-            encode_request_proto(event_cmd::REQUEST_EVENT, 14, &st_em),
-        )
+        .send(sw_ch, Bytes::from(st_em.encode_to_vec()))
         .await
         .unwrap();
     loop {
         let pkt = hmd_rx.recv().await.unwrap();
-        if pkt.channel == sw_ch {
-            if let RpcMessage::Response(resp) = decode_rpc(pkt.payload).unwrap() {
-                if resp.request_id == 14 {
-                    let em = EventMessage::decode(resp.body.as_slice()).unwrap();
+        if pkt.channel == 1 {
+            if let Ok(em) = EventMessage::decode(pkt.payload.as_ref()) {
+                if String::from_utf8_lossy(&em.event_type) == event_types::GET_STEAMVR_STATE_RESP {
                     let sr = GetSteamVrStateResponse::decode(em.contents.as_slice()).unwrap();
                     assert_eq!(sr.state, SteamVrState::KSteamVrStateConnected as i32);
                     break;
@@ -395,18 +433,16 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
         },
     );
     hmd_tx
-        .send(
-            sw_ch,
-            encode_request_proto(event_cmd::REQUEST_EVENT, 15, &init_vr_em),
-        )
+        .send(sw_ch, Bytes::from(init_vr_em.encode_to_vec()))
         .await
         .unwrap();
     loop {
         let pkt = hmd_rx.recv().await.unwrap();
-        if pkt.channel == sw_ch {
-            if let RpcMessage::Response(resp) = decode_rpc(pkt.payload).unwrap() {
-                if resp.request_id == 15 {
-                    let em = EventMessage::decode(resp.body.as_slice()).unwrap();
+        if pkt.channel == 1 {
+            if let Ok(em) = EventMessage::decode(pkt.payload.as_ref()) {
+                if String::from_utf8_lossy(&em.event_type)
+                    == event_types::INITIALIZE_STEAMVR_DRIVER_RESP
+                {
                     let ir = InitializeSteamVrDriverResponse::decode(em.contents.as_slice()).unwrap();
                     assert_eq!(ir.width, 1280);
                     assert_eq!(ir.frame_rate, 90);
@@ -423,10 +459,7 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
         },
     );
     hmd_tx
-        .send(
-            sw_ch,
-            encode_request_proto(event_cmd::REQUEST_EVENT, 16, &start_vr_em),
-        )
+        .send(sw_ch, Bytes::from(start_vr_em.encode_to_vec()))
         .await
         .unwrap();
 
@@ -440,36 +473,31 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
             .await
             .unwrap()
             .unwrap();
-        if pkt.channel != sw_ch {
+        if pkt.channel != 1 {
             continue;
         }
-        match decode_rpc(pkt.payload).unwrap() {
-            RpcMessage::Request(req) => {
-                let em = EventMessage::decode(req.body.as_slice()).unwrap();
-                if String::from_utf8_lossy(&em.event_type)
-                    == event_types::SET_STREAMING_SESSION_PARAM_REQ
-                {
-                    let sp = SetStreamingSessionParamRequest::decode(em.contents.as_slice()).unwrap();
-                    assert_eq!(
-                        sp.content_type,
-                        StreamingContentType::KStreamingContentSteamVrApp as i32
-                    );
-                    let param = sp.session_param.unwrap();
-                    assert_eq!(param.video_streams.len(), 2);
-                    assert_eq!(param.video_streams[0].description, b"left_eye");
-                    assert_eq!(param.video_streams[1].description, b"right_eye");
-                    assert_eq!(param.event_streams.len(), 1);
-                    vr_event_channel = Some(
-                        param.event_streams[0]
-                            .connection_config
-                            .as_ref()
-                            .unwrap()
-                            .channel as u8,
-                    );
-                }
+        let em = EventMessage::decode(pkt.payload.as_ref()).unwrap();
+        match String::from_utf8_lossy(&em.event_type).as_ref() {
+            event_types::SET_STREAMING_SESSION_PARAM_REQ => {
+                let sp = SetStreamingSessionParamRequest::decode(em.contents.as_slice()).unwrap();
+                assert_eq!(
+                    sp.content_type,
+                    StreamingContentType::KStreamingContentSteamVrApp as i32
+                );
+                let param = sp.session_param.unwrap();
+                assert_eq!(param.video_streams.len(), 2);
+                assert_eq!(param.video_streams[0].description, b"left_eye");
+                assert_eq!(param.video_streams[1].description, b"right_eye");
+                assert_eq!(param.event_streams.len(), 1);
+                vr_event_channel = Some(
+                    param.event_streams[0]
+                        .connection_config
+                        .as_ref()
+                        .unwrap()
+                        .channel as u8,
+                );
             }
-            RpcMessage::Response(resp) if resp.request_id == 16 => {
-                let em = EventMessage::decode(resp.body.as_slice()).unwrap();
+            event_types::START_STEAMVR_STREAMING_RESP => {
                 let r = StartSteamVrStreamingResponse::decode(em.contents.as_slice()).unwrap();
                 assert_eq!(r.result.unwrap().result_code, 0);
                 got_vr_resp = true;
@@ -697,11 +725,17 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
     {
         if let Ok(Some(pkt)) = tokio::time::timeout(Duration::from_millis(200), hmd_rx.recv()).await
         {
-            if pkt.channel != ev_ch && pkt.channel != sw_ch {
+            if pkt.channel != ev_ch && pkt.channel != 1 {
                 continue;
             }
-            if let Ok(RpcMessage::Notify { body, .. }) = decode_rpc(pkt.payload) {
-                if let Ok(em) = EventMessage::decode(body.as_ref()) {
+            let decoded_em = if pkt.channel == 1 {
+                EventMessage::decode(pkt.payload.as_ref()).ok()
+            } else if let Ok(RpcMessage::Notify { body, .. }) = decode_rpc(pkt.payload) {
+                EventMessage::decode(body.as_ref()).ok()
+            } else {
+                None
+            };
+            if let Some(em) = decoded_em {
                     match String::from_utf8_lossy(&em.event_type).as_ref() {
                         event_types::CHANGE_FACE_TRACKING_STATE => {
                             let ev =
@@ -746,7 +780,6 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
                         }
                         _ => {}
                     }
-                }
             }
         }
     }

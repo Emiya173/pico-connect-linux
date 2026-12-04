@@ -48,7 +48,8 @@ use crate::proto::ps_rpc::pico_connect::{
     InputDeviceEvent, LaunchDisplayRequest, LaunchDisplayResponse, LaunchSteamVrRequest,
     LaunchSteamVrResponse, MotionEvent, MultiMotionEvent, MultipleTouchEvent, PchActiveEvent,
     PchEnableEvent, PchRequestEvent, PchWindowMapEvent, PicoConnectAppInfo, PicoConnectStateType,
-    Resolution, SetDisplayResolutionRequest, SetDisplayResolutionResponse, SetPrivacyModeRequest,
+    ResetConnectPermissionEvent, Resolution, SetDisplayResolutionRequest,
+    SetDisplayResolutionResponse, SetPrivacyModeRequest,
     SetPrivacyModeResponse, SetStreamingSessionParamRequest, SetStreamingSessionParamResponse,
     StartDisplayDetectRequest, StartDisplayDetectResponse, StartDisplayStreamingRequest,
     StartDisplayStreamingResponse, StartSteamVrDriverRequest, StartSteamVrDriverResponse,
@@ -242,7 +243,7 @@ impl ServerConfig {
     pub fn local_service_info(&self) -> ServiceInfo {
         ServiceInfo {
             service_id: self.service_id.clone(),
-            service_name: "PICO Streaming Service".to_string(),
+            service_name: "StreamingServiceExternal".to_string(),
             service_version: "2.5.6.7".to_string(),
             service_type: StreamingServiceType::KStreamingServiceMrExternal as i32,
         }
@@ -396,7 +397,10 @@ pub struct PeerSession {
     input: VirtualInputDevice,
     next_req_id: AtomicU32,
     next_channel: u8,
-    switch_channel: Option<u8>,
+    /// Local RX switch channel we allocated & announced to HMD (`AllocateSwitchChannelEvent`).
+    local_switch_channel: Option<u8>,
+    /// Remote TX switch channel HMD allocated & announced to us (`AllocateSwitchChannelEvent`).
+    remote_switch_channel: Option<u8>,
     vr_event_channel: Option<u8>,
     connection_id: String,
     hmd_device_info: Option<DeviceInfo>,
@@ -451,7 +455,8 @@ impl PeerSession {
             input: VirtualInputDevice::try_open(),
             next_req_id: AtomicU32::new(1),
             next_channel: 1,
-            switch_channel: None,
+            local_switch_channel: None,
+            remote_switch_channel: None,
             vr_event_channel: None,
             connection_id: Uuid::new_v4().to_string(),
             hmd_device_info: None,
@@ -548,7 +553,10 @@ impl PeerSession {
             } else {
                 self.next_channel + 1
             };
-            if ch != 0 && !self.channel_roles.contains_key(&ch) && Some(ch) != self.switch_channel {
+            if ch != 0
+                && !self.channel_roles.contains_key(&ch)
+                && Some(ch) != self.local_switch_channel
+            {
                 return Ok(ch);
             }
         }
@@ -929,8 +937,8 @@ impl PeerSession {
         if let Some(ch) = self.vr_event_channel {
             self.sender.send(ch, wire).await?;
             info!(enable, mode = ?mode, ch, "sent ChangeFaceTrackingStateEvent on VR EventStream");
-        } else if let Some(sw) = self.switch_channel {
-            self.sender.send(sw, wire).await?;
+        } else if let Some(sw) = self.remote_switch_channel.or(self.local_switch_channel) {
+            self.sender.send(sw, Bytes::from(em.encode_to_vec())).await?;
         }
         Ok(())
     }
@@ -942,8 +950,8 @@ impl PeerSession {
         if let Some(ch) = self.vr_event_channel {
             self.sender.send(ch, wire).await?;
             info!(enable, ch, "sent ChangeEyeTrackingStateEvent on VR EventStream");
-        } else if let Some(sw) = self.switch_channel {
-            self.sender.send(sw, wire).await?;
+        } else if let Some(sw) = self.remote_switch_channel.or(self.local_switch_channel) {
+            self.sender.send(sw, Bytes::from(em.encode_to_vec())).await?;
         }
         Ok(())
     }
@@ -955,8 +963,8 @@ impl PeerSession {
         if let Some(ch) = self.vr_event_channel {
             self.sender.send(ch, wire).await?;
             info!(enable, ch, "sent ChangeHandTrackingStateEvent on VR EventStream");
-        } else if let Some(sw) = self.switch_channel {
-            self.sender.send(sw, wire).await?;
+        } else if let Some(sw) = self.remote_switch_channel.or(self.local_switch_channel) {
+            self.sender.send(sw, Bytes::from(em.encode_to_vec())).await?;
         }
         Ok(())
     }
@@ -977,11 +985,11 @@ impl PeerSession {
     }
 
     async fn ensure_switch_channel_allocated(&mut self) -> anyhow::Result<u8> {
-        if let Some(ch) = self.switch_channel {
+        if let Some(ch) = self.local_switch_channel {
             return Ok(ch);
         }
         let ch = self.alloc_channel()?;
-        self.switch_channel = Some(ch);
+        self.local_switch_channel = Some(ch);
         self.channel_roles.insert(ch, ChannelRole::PicoConnectSwitch);
 
         let ev = AllocateSwitchChannelEvent {
@@ -997,15 +1005,52 @@ impl PeerSession {
             &msg,
         );
         if let Err(e) = self.sender.send(CHANNEL_RPC_MAIN, wire).await {
-            self.switch_channel = None;
+            self.local_switch_channel = None;
             self.channel_roles.remove(&ch);
             return Err(e);
         }
-        info!(channel = ch, "allocated PICOConnect switch channel");
+        info!(channel = ch, "allocated local PICOConnect switch channel");
         Ok(ch)
     }
 
-    fn handle_channel0_service_event(&mut self, em: &EventMessage) -> anyhow::Result<()> {
+    async fn tx_switch_channel(&mut self) -> anyhow::Result<u8> {
+        if let Some(ch) = self.remote_switch_channel {
+            return Ok(ch);
+        }
+        self.ensure_switch_channel_allocated().await
+    }
+
+    /// Official `SwitchPicoConnectExternal::AllocateRemoteChannel -> SendPeerResetConnectPermission`:
+    /// Once the HMD allocates its remote `"PICOConnect"` switch channel, the PC MUST send a raw
+    /// `ResetConnectPermissionEvent` on that channel so the headset recognizes the PC app is ready
+    /// and sends `ApplyConnectPermissionRequest` to display this host in its scan list.
+    async fn send_reset_connect_permission(&mut self) -> anyhow::Result<()> {
+        let Some(remote_ch) = self.remote_switch_channel else {
+            return Ok(());
+        };
+        let ev = ResetConnectPermissionEvent {
+            reason: Some(crate::proto::ps_rpc::Result {
+                // `ps_common::Result(module = 0x10, code = 0x3FD, "Init Connect Permission")`
+                // encoded as `(0x10 << 24) | 0x3FD` = `0x100003FD`.
+                result_code: 0x1000_03FD,
+                description: "Init Connect Permission".to_string(),
+            }),
+            state_type: PicoConnectStateType::KPicoConnectStateIdle as i32,
+        };
+        let em = make_event_message(event_types::RESET_CONNECT_PERMISSION, &ev);
+        self.sender
+            .send(remote_ch, Bytes::from(em.encode_to_vec()))
+            .await?;
+        info!(
+            channel = remote_ch,
+            "sent ResetConnectPermissionEvent (Init Connect Permission) on PICOConnect switch channel"
+        );
+        Ok(())
+    }
+
+    /// Handle Channel 0 service events (`AllocateSwitchChannelEvent` / `ReleaseSwitchChannelEvent`).
+    /// Returns `Ok(true)` if the peer just allocated its remote `"PICOConnect"` switch channel.
+    fn handle_channel0_service_event(&mut self, em: &EventMessage) -> anyhow::Result<bool> {
         let raw_etype = String::from_utf8_lossy(&em.event_type);
         let etype = if raw_etype.contains('.') {
             raw_etype.into_owned()
@@ -1018,15 +1063,15 @@ impl PeerSession {
                 info!(
                     switch_type = %ev.switch_type,
                     channel = ev.channel_id,
-                    "HMD allocated switch channel"
+                    "HMD allocated remote switch channel"
                 );
-                let is_pico_connect = ev.switch_type.eq_ignore_ascii_case(event_types::SWITCH_TYPE_PICO_CONNECT)
+                let is_pico_connect = ev
+                    .switch_type
+                    .eq_ignore_ascii_case(event_types::SWITCH_TYPE_PICO_CONNECT)
                     || ev.switch_type.eq_ignore_ascii_case("pico_connect");
                 if is_pico_connect && ev.channel_id > 0 && ev.channel_id < 254 {
-                    let ch = ev.channel_id as u8;
-                    self.switch_channel = Some(ch);
-                    self.channel_roles
-                        .insert(ch, ChannelRole::PicoConnectSwitch);
+                    self.remote_switch_channel = Some(ev.channel_id as u8);
+                    return Ok(true);
                 }
             }
             event_types::RELEASE_SWITCH_CHANNEL | "ps_rpc.ReleaseSwitchChannelEvent" => {
@@ -1034,30 +1079,31 @@ impl PeerSession {
                 info!(
                     switch_type = %ev.switch_type,
                     channel = ev.channel_id,
-                    "HMD released switch channel"
+                    "HMD released remote switch channel"
                 );
                 if ev.channel_id > 0 && ev.channel_id < 254 {
                     let ch = ev.channel_id as u8;
-                    if self.switch_channel == Some(ch) {
-                        self.switch_channel = None;
-                        self.channel_roles.remove(&ch);
+                    if self.remote_switch_channel == Some(ch) {
+                        self.remote_switch_channel = None;
                     }
                 }
             }
             other => debug!(event_type = %other, "unhandled Channel 0 service event"),
         }
-        Ok(())
+        Ok(false)
     }
 
+    /// Official `SwitchConnectionManager::SendToConnection`: switch channel messages are sent as
+    /// RAW serialized `ps_rpc::EventMessage` directly in the channel payload (no `ps_rpc::Rpc`
+    /// `0x20C9` / `0x30` / `0x40` header).
     async fn send_switch_notify<M: Message>(
         &mut self,
         event_type: &str,
         payload: &M,
     ) -> anyhow::Result<()> {
-        let ch = self.ensure_switch_channel_allocated().await?;
+        let ch = self.tx_switch_channel().await?;
         let em = make_event_message(event_type, payload);
-        let wire = encode_notify_proto(event_cmd::NOTIFY_EVENT, &em);
-        self.sender.send(ch, wire).await
+        self.sender.send(ch, Bytes::from(em.encode_to_vec())).await
     }
 
     async fn send_switch_request<M: Message>(
@@ -1065,11 +1111,12 @@ impl PeerSession {
         event_type: &str,
         payload: &M,
     ) -> anyhow::Result<u32> {
-        let ch = self.ensure_switch_channel_allocated().await?;
+        let ch = self.tx_switch_channel().await?;
         let req_id = self.alloc_req_id();
         let em = make_event_message(event_type, payload);
-        let wire = encode_request_proto(event_cmd::REQUEST_EVENT, req_id, &em);
-        self.sender.send(ch, wire).await?;
+        self.sender
+            .send(ch, Bytes::from(em.encode_to_vec()))
+            .await?;
         Ok(req_id)
     }
 
@@ -1231,7 +1278,7 @@ impl PeerSession {
                     }
                     streaming_cmd::PROCESS_SERVICE_REQUEST => {
                         let em = EventMessage::decode(req.body.as_slice())?;
-                        self.handle_channel0_service_event(&em)?;
+                        let allocated_remote_switch = self.handle_channel0_service_event(&em)?;
                         // Official peer expects `EventMessage { contents: ps_rpc::Result("Success") }`
                         let ok_em = EventMessage {
                             event_id: 0,
@@ -1244,6 +1291,14 @@ impl PeerSession {
                         };
                         let wire = encode_response_proto(req.request_id, 0, &ok_em);
                         self.sender.send(CHANNEL_RPC_MAIN, wire).await?;
+                        if allocated_remote_switch {
+                            // Ensure HMD has our local switch channel before prompting it to
+                            // send `ApplyConnectPermissionRequest`.
+                            let _ = self.ensure_switch_channel_allocated().await;
+                            if let Err(e) = self.send_reset_connect_permission().await {
+                                warn!("failed sending ResetConnectPermissionEvent: {e}");
+                            }
+                        }
                     }
                     streaming_cmd::COMPATIBLE_CREATE_SESSION => {
                         let cr = CreateSessionReq::decode(req.body.as_slice())?;
@@ -1327,7 +1382,12 @@ impl PeerSession {
             RpcMessage::Notify { cmd_id, body } => match cmd_id {
                 streaming_cmd::PROCESS_SERVICE_NOTIFY => {
                     let em = EventMessage::decode(body.as_ref())?;
-                    self.handle_channel0_service_event(&em)?;
+                    if self.handle_channel0_service_event(&em)? {
+                        let _ = self.ensure_switch_channel_allocated().await;
+                        if let Err(e) = self.send_reset_connect_permission().await {
+                            warn!("failed sending ResetConnectPermissionEvent: {e}");
+                        }
+                    }
                 }
                 streaming_cmd::COMPATIBLE_PROCESS_SERVICE_EVENT => {
                     let ev = CompatibleServiceEventNotify::decode(body.as_ref())?;
@@ -1343,6 +1403,29 @@ impl PeerSession {
     }
 
     async fn handle_switch_channel(&mut self, channel: u8, payload: Bytes) -> anyhow::Result<()> {
+        // Official PICO Connect v20.6.7 `SwitchConnectionManager::NotifyReceiveData` carries
+        // RAW serialized `ps_rpc::EventMessage` directly in the switch channel payload (protobuf
+        // field tags 0x08 / 0x12 / 0x1A; no `ps_rpc::Rpc` 0x20C9 / 0x30 / 0x40 framing).
+        if matches!(payload.first(), Some(0x08 | 0x12 | 0x1A)) {
+            if let Ok(em) = EventMessage::decode(payload.as_ref()) {
+                if !em.event_type.is_empty()
+                    && em
+                        .event_type
+                        .iter()
+                        .all(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'_')
+                {
+                    debug!(
+                        channel,
+                        event_type = %String::from_utf8_lossy(&em.event_type),
+                        len = em.contents.len(),
+                        "received raw EventMessage on PICOConnect switch channel"
+                    );
+                    return self.handle_pico_connect_event(em, None, channel).await;
+                }
+            }
+        }
+
+        // Fallback for legacy/test EventServer-framed switch packets (`0x20C9` / `0x30` / `0x40`).
         match decode_rpc(payload)? {
             RpcMessage::Notify { cmd_id, body } => {
                 if cmd_id == event_cmd::NOTIFY_EVENT {
@@ -1382,8 +1465,12 @@ impl PeerSession {
             let wire = encode_response_proto(req_id, 0, &em);
             self.sender.send(channel, wire).await
         } else {
-            let wire = encode_notify_proto(event_cmd::NOTIFY_EVENT, &em);
-            self.sender.send(channel, wire).await
+            // Official `SwitchConnectionManager::SendToConnection`: send RAW `EventMessage`
+            // on the remote switch channel (or fallback to `channel` when not set).
+            let tx_ch = self.remote_switch_channel.unwrap_or(channel);
+            self.sender
+                .send(tx_ch, Bytes::from(em.encode_to_vec()))
+                .await
         }
     }
 
