@@ -116,6 +116,8 @@ pico-connect-linux/
 
 ---
 
-## 开源协议
+## 开源协议与免责声明
 
-本项目采用 **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)** 开源协议，详见 [LICENSE](LICENSE)。
+本项目采用 **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)** 开源协议，详见 [LICENSE](LICENSE) 及补充声明 [NOTICE](NOTICE)。
+
+> **免责声明**：本项目**不是** PICO 官方程序，也未获得 PICO 官方的认可、授权或支持，仅作为 Linux 桌面环境下的独立替代方案提供。PICO 相关的软件、硬件、商标及相关产品的全部权利均归 PICO 官方主体所有。本软件按“现状”（AS IS）提供，不附带任何形式的担保。

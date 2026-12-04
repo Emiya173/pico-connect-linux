@@ -1,0 +1,45 @@
+DISCLAIMER & TRADEMARK NOTICE (AGPL-3.0 Section 7 Supplemental Notice)
+=======================================================================
+
+1. Non-Affiliation Disclaimer
+   `pico-connect-linux` is an independent, unofficial, community-developed
+   open-source project. This project is NOT an official PICO program and is
+   NOT affiliated with, endorsed, sponsored, authorized, or supported by
+   PICO or its parent/affiliated entities in any way.
+
+2. Purpose
+   This software is provided solely as an independent Linux desktop
+   interoperability alternative for PICO Connect.
+
+3. Intellectual Property & Trademarks
+   "PICO", "PICO Connect", "PICO Space Pro", and all related PICO software,
+   hardware, firmware, protocols, trademarks, service marks, and products are
+   the exclusive property of their respective official PICO entities. No
+   trademark rights are granted by this project (GNU AGPLv3 Section 7(e)).
+
+4. No Warranty & Limitation of Liability
+   In accordance with Sections 15 and 16 of the GNU Affero General Public
+   License v3.0 (see `LICENSE`), this software is provided "AS IS", without
+   warranty of any kind. Users assume all risks associated with its use.
+
+-----------------------------------------------------------------------
+
+免责声明与商标声明（GNU AGPLv3 第 7 条补充声明）
+=======================================================================
+
+1. 非官方声明
+   本项目（`pico-connect-linux`）为独立的非官方开源项目，不是 PICO 官方
+   程序，亦未获得 PICO 或其关联官方主体的任何认可、授权、赞助或技术支持。
+
+2. 项目用途
+   本项目仅作为 Linux 桌面环境下的互操作替代方案提供。
+
+3. 知识产权与商标归属
+   PICO、PICO Connect（PICO 互联）、PICO Space Pro 以及所有相关的软件、
+   硬件、固件、商标及相关产品的知识产权均归 PICO 官方主体所有。本项目不
+   授予任何商标使用权（依据 GNU AGPLv3 第 7(e) 条）。
+
+4. 无担保与责任限制
+   依据 GNU AGPLv3 协议（详见 `LICENSE`）第 15、16 条，本软件按“现状”
+   （AS IS）提供，不附带任何明示或暗示的担保；使用本软件产生的全部风险由
+   使用者自行承担。
