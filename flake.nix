@@ -59,7 +59,7 @@
         in
         pkgs'.rustPlatform.buildRustPackage {
           pname = "pico-connect-linux";
-          version = "0.2.0";
+          version = "0.0.1";
 
           inherit src;
 
