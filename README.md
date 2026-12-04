@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README_ZH.md)
 
-An open-source Linux (NixOS-friendly) reimplementation of **PICO Connect v20.6.7.8** featuring the full streaming server protocol, native SteamVR Linux Direct-Mode capture driver, built-in **VRCFaceTracking (VRCFT)** Unified Expressions v2 engine, native Wayland/KDE seamless mouse/keyboard crossing (PCH) & virtual displays, and a bilingual (Zh/En) `eframe`/`egui` control panel.
+An open-source Linux (NixOS-friendly) reimplementation of **PICO Connect v20.6.7.8**, **primarily built and adapted for PICO Space Pro on Linux** (while remaining compatible with other PICO headsets using the PICO Connect protocol). It provides the full streaming server protocol, native SteamVR Linux Direct-Mode capture driver, controller-less 31-bone hand tracking passthrough, built-in **VRCFaceTracking (VRCFT)** Unified Expressions v2 engine, native Wayland/KDE seamless mouse/keyboard crossing (PCH) & virtual displays, and a bilingual (Zh/En) `eframe`/`egui` control panel.
 
 Based on protocol analysis of the official `PICOConnect-v20.6.7.8` desktop clients, covering:
 
@@ -22,6 +22,7 @@ Based on protocol analysis of the official `PICOConnect-v20.6.7.8` desktop clien
   - Uses OpenVR 2.x Linux Direct-Mode APIs (`IVRDriverDirectModeComponent_009` + `IVRIPCResourceManagerClient_003` + `VK_KHR_external_memory_fd` + `VkMemoryDedicatedAllocateInfo`) with automatic `VkCmdBlitImage` RGBA8 resolve for HDR (`R16G16B16A16_SFLOAT`), UV bounds, and SBS textures
   - Zero global Vulkan layer injection required — works seamlessly across NixOS Steam `bwrap` / `uu-netns` sandboxes and NVIDIA RTX GPUs (legacy `libpico_vulkan_layer.so` also included as an optional fallback)
   - Streams 6DoF HMD + dual controller poses, inputs, FOV/IPD/refresh rate to `vrserver`, and forwards haptics (`ControllerVibrationEvent`) back to the headset
+  - **Full Hand Tracking Passthrough (PICO Space Pro Ready)**: decodes all 26 OpenXR hand joints (`HandJointLocationsEvent`) into SteamVR **31-bone Skeletal Input** (`/input/skeleton/left` & `/input/skeleton/right`, verified against Valve's `vr_glove_*_model_slim.glb` bone basis), plus automatic **controller-less gesture fallback** (aim-ray 6DoF pose, index pinch → Trigger, grasp/middle pinch → Grip, ring pinch → A/X, little pinch → Menu/Dashboard)
 - **Built-in VRCFaceTracking (VRCFT) + Eye Tracking**:
   - Controls PICO headset face tracking (Mode 1: 52 IR face / Mode 2: 20 audio lips / Mode 3: 72 hybrid / Mode 4: visemes), eye tracking (with 2D gaze foveation metadata), and hand tracking
   - **VRCFT Standalone Mode (default)**: directly replaces external VRCFaceTracking by emitting complete **Unified Expressions v2** (`/avatar/parameters/FT/v2/...`) + native VRChat eye tracking (`/tracking/eye/...`) + **OSCQuery HTTP/mDNS** (`_oscjson._tcp.local.`) discovery

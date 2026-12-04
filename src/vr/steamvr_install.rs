@@ -142,7 +142,7 @@ pub fn install_and_register_steamvr(install_vk_layer: bool) -> Result<String> {
 "#,
     )?;
 
-    // Write PICO 4 / 4 Ultra OpenVR input profile
+    // Write PICO Space Pro OpenVR input profile (controllers + 31-bone hand skeletons)
     fs::write(
         input_dir.join("pico_controller_profile.json"),
         PICO_CONTROLLER_PROFILE_JSON,
@@ -270,6 +270,8 @@ const PICO_CONTROLLER_PROFILE_JSON: &str = r#"{
     "/input/grip": { "type": "trigger", "value": true, "click": true, "order": 8 },
     "/input/joystick": { "type": "joystick", "click": true, "touch": true, "order": 9 },
     "/input/thumbrest": { "type": "button", "touch": true, "order": 10 },
+    "/input/skeleton/left": { "type": "skeleton", "skeleton": "/skeleton/hand/left", "side": "left", "order": 11 },
+    "/input/skeleton/right": { "type": "skeleton", "skeleton": "/skeleton/hand/right", "side": "right", "order": 12 },
     "/pose/raw": { "type": "pose" },
     "/output/haptic": { "type": "vibration" }
   }

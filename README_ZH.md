@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-Linux（NixOS 友好）下复刻 **PICO Connect（PICO 互联）v20.6.7.8** 的开源协议服务端、SteamVR 原生 Direct-Mode 采集驱动、内置 **VRCFaceTracking (VRCFT)** Unified Expressions v2 引擎、Wayland/KDE 边缘跨屏键鼠联动与原生虚拟显示器，以及中英双语 `eframe`/`egui` 图形控制面板。
+**主要面向 PICO Space Pro 进行 Linux（NixOS 友好）原生适配**的 **PICO Connect（PICO 互联）v20.6.7.8** 开源协议服务端（同时兼容其他支持 PICO 互联协议的 PICO 头显）。提供完整串流服务端协议、SteamVR Linux 原生 Direct-Mode 采集驱动、无手柄 31 骨骼手部追踪透传、内置 **VRCFaceTracking (VRCFT)** Unified Expressions v2 引擎、Wayland/KDE 边缘跨屏键鼠联动与原生虚拟显示器，以及中英双语 `eframe`/`egui` 图形控制面板。
 
 基于对官方 `PICOConnect-v20.6.7.8` 桌面端的协议分析还原，完整覆盖以下能力：
 
@@ -22,6 +22,7 @@ Linux（NixOS 友好）下复刻 **PICO Connect（PICO 互联）v20.6.7.8** 的�
   - 采用 OpenVR 2.x Linux Direct-Mode API（`IVRDriverDirectModeComponent_009` + `IVRIPCResourceManagerClient_003` + `VK_KHR_external_memory_fd` + `VkMemoryDedicatedAllocateInfo`），内置 `vkCmdBlitImage` RGBA8 Resolve 支持 HDR（`R16G16B16A16_SFLOAT`）、UV 裁剪/翻转与单图 SBS
   - 无需注入全局 Vulkan Implicit Layer，兼容 NixOS Steam `bwrap` / `uu-netns` 沙箱与 NVIDIA RTX 显卡（同时保留 `libpico_vulkan_layer.so` 作为可选兼容层）
   - 实时向 `vrserver` 推送头显 + 左右手柄 6DoF 位姿、输入、FOV/IPD/刷新率，并回传手柄震动（`ControllerVibrationEvent`）
+  - **完整手部追踪透传（PICO Space Pro 无手柄开箱即用）**：实时解码 26 个 OpenXR 手部关节（`HandJointLocationsEvent`）并转换为 SteamVR **31 骨骼手势输入**（`/input/skeleton/left` & `/input/skeleton/right`，对齐 Valve `vr_glove_*_model_slim.glb` 骨骼轴向）；无物理手柄时自动回退为裸手控制器交互（瞄准射线 6DoF 位姿、食指捏合 → Trigger、握拳/中指捏合 → Grip、无名指捏合 → A/X、小指捏合 → 菜单/SteamVR 仪表盘）
 - **内置 VRCFaceTracking (VRCFT) + 眼动追踪**：
   - 完整控制头显面捕模式（Mode 1=52 红外 / Mode 2=20 唇动 / Mode 3=72 混合 / Mode 4=Viseme）、眼追（含 2D 注视点）与裸手追踪
   - **内置 VRCFT 直出模式（默认）**：无需额外安装 VRCFaceTracking，直接输出完整 **Unified Expressions v2**（`/avatar/parameters/FT/v2/...`）+ VRChat 原生眼追（`/tracking/eye/...`）+ **OSCQuery HTTP/mDNS**（`_oscjson._tcp.local.`）自动发现

@@ -21,9 +21,10 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::proto::ps_rpc::{ControllerVibrationEvent, SideType};
-use crate::vr::session::VrTrackingHub;
+use crate::vr::session::{HAND_JOINT_COUNT, HandSnapshot, VrTrackingHub};
 
 pub const BRIDGE_MAGIC: u32 = 0x5049_434F; // "PICO"
+pub const BRIDGE_VERSION: u32 = 2;
 pub const SHM_MAGIC: u32 = 0x5056_4B46; // "PVKF" (PICO Vulkan Frame)
 pub const SHM_MAX_W: usize = 5120;
 pub const SHM_MAX_H: usize = 2560;
@@ -48,7 +49,74 @@ pub fn shm_frame_path() -> PathBuf {
     pico_data_dir().join("vr-frames.shm")
 }
 
-/// Binary tracking packet sent from Rust server -> C++ `driver_pico_linux.so` over `vr-bridge.sock`.
+/// Binary 26-joint OpenXR hand tracking payload sent per hand in `BridgeTrackingPacket` (792 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct BridgeHandData {
+    pub active: u32,
+    pub aim_valid: u32,
+    pub aim_pos: [f32; 3],
+    pub aim_rot: [f32; 4], // x, y, z, w
+    pub pinch_index: f32,
+    pub pinch_middle: f32,
+    pub pinch_ring: f32,
+    pub pinch_little: f32,
+    pub grasp_value: f32,
+    pub click_strength: f32,
+    pub joint_valid_mask: u32,
+    pub joint_pos: [[f32; 3]; HAND_JOINT_COUNT],
+    pub joint_rot: [[f32; 4]; HAND_JOINT_COUNT], // x, y, z, w
+}
+
+impl Default for BridgeHandData {
+    fn default() -> Self {
+        Self {
+            active: 0,
+            aim_valid: 0,
+            aim_pos: [0.0; 3],
+            aim_rot: [0.0, 0.0, 0.0, 1.0],
+            pinch_index: 0.0,
+            pinch_middle: 0.0,
+            pinch_ring: 0.0,
+            pinch_little: 0.0,
+            grasp_value: 0.0,
+            click_strength: 0.0,
+            joint_valid_mask: 0,
+            joint_pos: [[0.0; 3]; HAND_JOINT_COUNT],
+            joint_rot: [[0.0, 0.0, 0.0, 1.0]; HAND_JOINT_COUNT],
+        }
+    }
+}
+
+impl From<&HandSnapshot> for BridgeHandData {
+    fn from(h: &HandSnapshot) -> Self {
+        let mut out = Self {
+            active: u32::from(h.active),
+            aim_valid: u32::from(h.aim_valid),
+            aim_pos: h.aim_pos,
+            aim_rot: h.aim_rot,
+            pinch_index: h.pinch_index,
+            pinch_middle: h.pinch_middle,
+            pinch_ring: h.pinch_ring,
+            pinch_little: h.pinch_little,
+            grasp_value: h.grasp_value,
+            click_strength: h.click_strength,
+            joint_valid_mask: 0,
+            joint_pos: [[0.0; 3]; HAND_JOINT_COUNT],
+            joint_rot: [[0.0, 0.0, 0.0, 1.0]; HAND_JOINT_COUNT],
+        };
+        for (i, j) in h.joints.iter().enumerate() {
+            if j.valid {
+                out.joint_valid_mask |= 1u32 << i;
+                out.joint_pos[i] = j.pos;
+                out.joint_rot[i] = j.rot;
+            }
+        }
+        out
+    }
+}
+
+/// Binary tracking packet sent from Rust server -> C++ `driver_pico_linux.so` over `vr-bridge.sock` (1848 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BridgeTrackingPacket {
@@ -88,6 +156,9 @@ pub struct BridgeTrackingPacket {
     pub right_joy_y: f32,
     pub right_trigger: f32,
     pub right_grip: f32,
+    // Left & Right OpenXR 26-joint hand tracking (PICO Space Pro hand tracking passthrough)
+    pub left_hand: BridgeHandData,
+    pub right_hand: BridgeHandData,
 }
 
 /// Binary haptic feedback packet sent from C++ `driver_pico_linux.so` -> Rust server.
@@ -195,7 +266,7 @@ pub fn spawn_steamvr_driver_bridge(
                                             let snap = hub_c.snapshot();
                                             let pkt = BridgeTrackingPacket {
                                                 magic: BRIDGE_MAGIC,
-                                                version: 1,
+                                                version: BRIDGE_VERSION,
                                                 timestamp_ns: snap.hmd.timestamp_ns,
                                                 hmd_active: u32::from(snap.hmd.active),
                                                 hmd_pos: snap.hmd.position,
@@ -236,6 +307,8 @@ pub fn spawn_steamvr_driver_bridge(
                                                 right_joy_y: snap.right_controller.joystick_y,
                                                 right_trigger: snap.right_controller.trigger,
                                                 right_grip: snap.right_controller.grip,
+                                                left_hand: BridgeHandData::from(&snap.left_hand),
+                                                right_hand: BridgeHandData::from(&snap.right_hand),
                                             };
                                             let bytes = unsafe {
                                                 std::slice::from_raw_parts(
@@ -413,4 +486,17 @@ impl Drop for SteamVrShmReader {
 pub struct StereoFrameChannels {
     pub left_tx: mpsc::Sender<Vec<u8>>,
     pub right_tx: mpsc::Sender<Vec<u8>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_abi_struct_sizes_match_cpp() {
+        assert_eq!(std::mem::size_of::<BridgeHandData>(), 792);
+        assert_eq!(std::mem::size_of::<BridgeTrackingPacket>(), 1848);
+        assert_eq!(std::mem::size_of::<BridgeHapticPacket>(), 20);
+        assert_eq!(std::mem::size_of::<ShmFrameHeader>(), 128);
+    }
 }

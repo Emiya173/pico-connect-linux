@@ -21,8 +21,9 @@ use pico_connect_linux::proto::ps_rpc::{
     ClockSyncReq, ClockSyncResp, ConnectPeerServiceReq, ConnectPeerServiceResp, ConnectionType,
     ControllerButtonEvent, ControllerVibrationEvent, DeviceInfo, DevicePose, DevicePoseEvent,
     DeviceType, EventMessage, EyeGazeData2D, EyeTrackingDataEvent, EyeTrackingDataPico,
-    FacialSimulationDataEvent, KeepAliveReq, KeepAliveResp, Quaternion, ServiceInfo, SideType,
-    Vector,
+    FacialSimulationDataEvent, HandAimState, HandInteractionInputState, HandInteractionState,
+    HandJointLocation, HandJointLocations, HandJointLocationsEvent, KeepAliveReq, KeepAliveResp,
+    Pose, Quaternion, ServiceInfo, SideType, Vector,
 };
 use pico_connect_linux::proto::{controller_buttons, event_types, make_event_message};
 use pico_connect_linux::rpc::wire::{
@@ -564,6 +565,73 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
         .await
         .unwrap();
 
+    // 7b. Send PICO Hand Tracking 26-joint skeleton + Space Pro pinch/grasp state over VR EventStream
+    let make_test_hand = |side: SideType, pinch_idx: f32, grasp: f32| {
+        let joints: Vec<HandJointLocation> = (0..26)
+            .map(|i| HandJointLocation {
+                location_flags: 0x0F,
+                pose: Some(Pose {
+                    position: Some(Vector {
+                        x: if side == SideType::KSideLeft { -0.2 } else { 0.2 },
+                        y: 1.3 + i as f32 * 0.005,
+                        z: -0.35 - i as f32 * 0.004,
+                    }),
+                    orientation: Some(Quaternion {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 0.0,
+                        w: 1.0,
+                    }),
+                }),
+                radius: 0.01,
+            })
+            .collect();
+        HandJointLocations {
+            side_type: side as i32,
+            timestamp_ns: 45_000_000,
+            is_active: true,
+            joint_locations: joints,
+            joint_velocities: Vec::new(),
+            aim_state: Some(HandAimState {
+                status: 0x3,
+                aim_pose: Some(Pose {
+                    position: Some(Vector { x: 0.2, y: 1.35, z: -0.4 }),
+                    orientation: Some(Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }),
+                }),
+                pinch_strength_index: pinch_idx,
+                pinch_strength_middle: 0.2,
+                pinch_strength_ring: 0.0,
+                pinch_strength_little: 0.0,
+                click_strength: pinch_idx,
+            }),
+            interaction_state: Some(HandInteractionState {
+                pinch: None,
+                poke: None,
+                aim_activate: None,
+                grasp: Some(HandInteractionInputState {
+                    active: true,
+                    ready: true,
+                    pose_valid: false,
+                    value: grasp,
+                    pose: None,
+                }),
+            }),
+        }
+    };
+    let hand_ev = make_event_message(
+        event_types::HAND_TRACKING_DATA,
+        &HandJointLocationsEvent {
+            hand_joints: vec![
+                make_test_hand(SideType::KSideLeft, 0.15, 0.85),
+                make_test_hand(SideType::KSideRight, 0.92, 0.10),
+            ],
+        },
+    );
+    hmd_tx
+        .send(ev_ch, encode_notify_proto(event_cmd::NOTIFY_EVENT, &hand_ev))
+        .await
+        .unwrap();
+
     // 8. Trigger live SSW (half frame rate), ChangeConfigEvent, PCH enable/active, and haptics
     ctrl_tx
         .send(TrackingControlCmd::SetHalfFrameRate(true))
@@ -688,4 +756,11 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
     assert!(snap.eye.active);
     assert!((snap.eye.left_openness - 0.75).abs() < 1e-4);
     assert!((snap.eye.left_gaze_2d[0] - 0.42).abs() < 1e-4);
+    assert!(snap.hand_tracking_active);
+    assert!(snap.left_hand.active && snap.right_hand.active);
+    assert_eq!(snap.left_hand.valid_joint_count(), 26);
+    assert_eq!(snap.right_hand.valid_joint_count(), 26);
+    assert!((snap.left_hand.grasp_value - 0.85).abs() < 1e-4);
+    assert!((snap.right_hand.pinch_index - 0.92).abs() < 1e-4);
+    assert!(snap.right_hand.aim_valid);
 }

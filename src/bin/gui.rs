@@ -636,7 +636,7 @@ impl PicoGuiApp {
                                 ui.selectable_value(
                                     &mut self.cfg.codec,
                                     VideoCodecType::KAv1,
-                                    tr(lang, "AV1 (最高 600 Mbps, RTX 40 / PICO 4 Ultra)", "AV1 (max 600 Mbps, RTX 40 / PICO 4 Ultra)"),
+                                    tr(lang, "AV1 (最高 600 Mbps, RTX 40 / PICO Space Pro)", "AV1 (max 600 Mbps, RTX 40 / PICO Space Pro)"),
                                 );
                             });
                         let max_br = self.cfg.max_vr_bitrate_kbps();
@@ -1592,7 +1592,7 @@ impl PicoGuiApp {
                             .selectable_value(
                                 &mut self.cfg.face_tracking_mode,
                                 FaceTrackingMode::FaceOnly,
-                                tr(lang, "Mode 1: 52 红外表情 (PICO 4 Pro/Enterprise)", "Mode 1: 52 IR Face"),
+                                tr(lang, "Mode 1: 52 红外表情 (PICO Space Pro / 4 Pro)", "Mode 1: 52 IR Face (PICO Space Pro / 4 Pro)"),
                             )
                             .changed();
                         changed |= ui
@@ -1844,6 +1844,88 @@ impl PicoGuiApp {
                     rect.top() + gy * rect.height(),
                 );
                 painter.circle_filled(dot, 7.0, ACCENT);
+            });
+        });
+
+        ui.add_space(10.0);
+
+        // Live Hand Tracking Passthrough card (OpenVR 31-bone skeleton + Space Pro gesture fallback)
+        card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "手部追踪透传 (SteamVR 31 骨骼 + Space Pro 无手柄手势交互)",
+                        "Hand Tracking Passthrough (SteamVR 31-Bone Skeleton + Space Pro Gestures)",
+                    ))
+                    .size(14.5)
+                    .strong(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    pill_badge(
+                        ui,
+                        if vr.hand_tracking_active {
+                            tr(lang, "手追活跃", "Hands Active")
+                        } else {
+                            tr(lang, "等待手追数据", "Waiting for Hands")
+                        },
+                        if vr.hand_tracking_active {
+                            STATUS_OK
+                        } else {
+                            TEXT_MUTED
+                        },
+                    );
+                });
+            });
+            ui.label(
+                RichText::new(tr(
+                    lang,
+                    "无物理手柄时自动启用裸手控制：食指捏合=Trigger | 握拳/中指捏合=Grip | 无名指捏合=A/X | 小指捏合=菜单/仪表盘",
+                    "Controller-less fallback: Index pinch=Trigger | Grasp/Middle pinch=Grip | Ring pinch=A/X | Little pinch=Menu/Dashboard",
+                ))
+                .size(11.5)
+                .color(TEXT_MUTED),
+            );
+            ui.separator();
+
+            ui.columns(2, |hcols| {
+                for (col_idx, (title_zh, title_en, hand)) in [
+                    ("左手 (Left Hand)", "Left Hand", &vr.left_hand),
+                    ("右手 (Right Hand)", "Right Hand", &vr.right_hand),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let ui = &mut hcols[col_idx];
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(tr(lang, title_zh, title_en)).strong());
+                        ui.label(
+                            RichText::new(format!(
+                                "  {}/26 joints | {}",
+                                hand.valid_joint_count(),
+                                if hand.active { "Tracked" } else { "Idle" }
+                            ))
+                            .size(11.5)
+                            .color(if hand.active { ACCENT } else { TEXT_MUTED }),
+                        );
+                    });
+                    for (lbl, val) in [
+                        ("Index Pinch (Trigger)", hand.pinch_index.max(hand.click_strength)),
+                        ("Grasp / Mid (Grip)", hand.grasp_value.max(hand.pinch_middle)),
+                        ("Ring Pinch (A/X)", hand.pinch_ring),
+                        ("Little Pinch (Menu)", hand.pinch_little),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.add_sized([132.0, 15.0], egui::Label::new(RichText::new(lbl).size(11.5)));
+                            ui.add(
+                                ProgressBar::new(val.clamp(0.0, 1.0))
+                                    .desired_height(11.0)
+                                    .fill(ACCENT_BLUE)
+                                    .text(format!("{:.0}%", val * 100.0)),
+                            );
+                        });
+                    }
+                }
             });
         });
     }

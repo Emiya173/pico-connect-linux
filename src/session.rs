@@ -68,10 +68,10 @@ use crate::proto::ps_rpc::{
     ConnectionType, ControllerButtonEvent, ControllerStateEvent, ControllerVibrationEvent,
     CreateSessionReq, CreateSessionResp, DeviceBatteryVolumesEvent, DeviceInfo, DevicePoseEvent,
     Direction, DisconnectPeerServiceReq, DisconnectPeerServiceResp, EventMessage, EventStream,
-    EyeTrackingDataEvent, FacialSimulationDataEvent, FovChangedEvent, IpdChangedEvent,
-    KeepAliveReq, KeepAliveResp, PackageConfig, ReleaseSwitchChannelEvent, ServiceInfo,
-    SessionParam, StreamingServiceType, UpdateSessionStateReq, UpdateSessionStateResp,
-    VideoCodecConfig, VideoStream, ViewLocationsEvent,
+    EyeTrackingDataEvent, FacialSimulationDataEvent, FovChangedEvent, HandJointLocationsEvent,
+    IpdChangedEvent, KeepAliveReq, KeepAliveResp, PackageConfig, ReleaseSwitchChannelEvent,
+    ServiceInfo, SessionParam, StreamingServiceType, UpdateSessionStateReq,
+    UpdateSessionStateResp, VideoCodecConfig, VideoStream, ViewLocationsEvent,
 };
 use crate::proto::{err_result, event_types, make_event_message, ok_result};
 use crate::rpc::wire::{
@@ -184,7 +184,7 @@ impl Default for ServerConfig {
             face_tracking_mode: FaceTrackingMode::HybridFaceAndLips,
             vrcft_output_mode: VrcftOutputMode::VrcftStandalone,
             enable_eye_tracking: true,
-            enable_hand_tracking: false,
+            enable_hand_tracking: true,
             osc_enabled: true,
             osc_target: "127.0.0.1:9000".parse().unwrap(),
         }
@@ -625,6 +625,7 @@ impl PeerSession {
         self.stop_desktop_streaming();
         self.stop_vr_streaming();
         self.stop_audio_streams();
+        self.vr_hub.reset_tracking_inputs();
         if let Some(st) = &self.status {
             if let Ok(mut guard) = st.write() {
                 if guard.connected_peer.as_ref().map(|p| p.session_id) == Some(self.session_id) {
@@ -656,6 +657,9 @@ impl PeerSession {
             }
             TrackingControlCmd::SetHandTracking { enable } => {
                 self.cfg.enable_hand_tracking = enable;
+                if !enable {
+                    self.vr_hub.set_hand_tracking_active(false);
+                }
                 self.send_hand_tracking_state(enable).await?;
             }
             TrackingControlCmd::PushConfigJson(contents) => {
@@ -1840,7 +1844,9 @@ impl PeerSession {
                 }
             }
             event_types::HAND_TRACKING_DATA => {
-                self.vr_hub.set_hand_tracking_active(true);
+                if let Ok(ev) = HandJointLocationsEvent::decode(em.contents.as_slice()) {
+                    self.vr_hub.on_hand_tracking(&ev);
+                }
             }
             other => {
                 trace!(event_type = %other, "VR EventStream event");
@@ -2393,6 +2399,7 @@ impl PeerSession {
 
     fn stop_vr_streaming(&mut self) {
         self.vr_event_channel = None;
+        self.vr_hub.reset_tracking_inputs();
         if let Some(grp) = self.active_vr.take() {
             let _ = grp.stop_tx.send(true);
             for ch in grp.channels {

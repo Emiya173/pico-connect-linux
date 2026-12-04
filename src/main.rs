@@ -172,9 +172,9 @@ struct Args {
     #[arg(long)]
     no_eye_tracking: bool,
 
-    /// Enable PICO Hand Tracking
+    /// Disable PICO Hand Tracking passthrough (enabled by default for Space Pro / controller-less mode)
     #[arg(long)]
-    hand_tracking: bool,
+    no_hand_tracking: bool,
 
     /// VRChat OSC UDP target for face & eye tracking
     #[arg(long, default_value = "127.0.0.1:9000")]
@@ -306,7 +306,7 @@ async fn main() -> anyhow::Result<()> {
         face_tracking_mode: face_mode,
         vrcft_output_mode: VrcftOutputMode::VrcftStandalone,
         enable_eye_tracking: !args.no_eye_tracking,
-        enable_hand_tracking: args.hand_tracking,
+        enable_hand_tracking: !args.no_hand_tracking,
         osc_enabled: !args.no_osc,
         osc_target: args.osc_target,
     };

@@ -28,7 +28,7 @@ use crate::proto::ps_rpc::package_config::PackageType;
 use crate::proto::ps_rpc::{
     ControllerButtonEvent, ControllerStateEvent, DeviceBatteryVolumesEvent, DevicePose,
     DevicePoseEvent, DeviceType, EyeTrackingDataEvent, FacialSimulationDataEvent, FovChangedEvent,
-    IpdChangedEvent, SideType, ViewLocationsEvent,
+    HandJointLocations, HandJointLocationsEvent, IpdChangedEvent, SideType, ViewLocationsEvent,
 };
 use crate::transport::tcp::PeerSender;
 use crate::vr::face_tracking::{
@@ -111,6 +111,252 @@ pub struct FovSnapshot {
     pub down: f32,
 }
 
+pub const HAND_JOINT_COUNT: usize = 26;
+
+#[inline]
+fn sanitize_finite(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+#[inline]
+fn sanitize_unit01(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn sanitize_quat(q: [f32; 4]) -> [f32; 4] {
+    let x = sanitize_finite(q[0]);
+    let y = sanitize_finite(q[1]);
+    let z = sanitize_finite(q[2]);
+    let w = sanitize_finite(q[3]);
+    let n2 = x * x + y * y + z * z + w * w;
+    if !n2.is_finite() || n2 < 1e-8 {
+        [0.0, 0.0, 0.0, 1.0]
+    } else {
+        let inv = n2.sqrt().recip();
+        [x * inv, y * inv, z * inv, w * inv]
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct HandJointPose {
+    pub valid: bool,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4], // x, y, z, w
+    pub radius: f32,
+}
+
+impl Default for HandJointPose {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            pos: [0.0; 3],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            radius: 0.0,
+        }
+    }
+}
+
+/// Decoded PICO / OpenXR `XR_EXT_hand_tracking` 26-joint hand snapshot + aim & pinch/grasp state.
+#[derive(Debug, Clone, Serialize)]
+pub struct HandSnapshot {
+    pub active: bool,
+    pub timestamp_ns: i64,
+    #[serde(skip)]
+    pub last_updated: Option<Instant>,
+    pub joints: [HandJointPose; HAND_JOINT_COUNT],
+    pub aim_valid: bool,
+    pub aim_pos: [f32; 3],
+    pub aim_rot: [f32; 4], // x, y, z, w
+    pub pinch_index: f32,
+    pub pinch_middle: f32,
+    pub pinch_ring: f32,
+    pub pinch_little: f32,
+    pub click_strength: f32,
+    pub grasp_value: f32,
+    pub poke_active: bool,
+}
+
+impl Default for HandSnapshot {
+    fn default() -> Self {
+        Self {
+            active: false,
+            timestamp_ns: 0,
+            last_updated: None,
+            joints: [HandJointPose::default(); HAND_JOINT_COUNT],
+            aim_valid: false,
+            aim_pos: [0.0; 3],
+            aim_rot: [0.0, 0.0, 0.0, 1.0],
+            pinch_index: 0.0,
+            pinch_middle: 0.0,
+            pinch_ring: 0.0,
+            pinch_little: 0.0,
+            click_strength: 0.0,
+            grasp_value: 0.0,
+            poke_active: false,
+        }
+    }
+}
+
+const HAND_STALE_TIMEOUT: Duration = Duration::from_millis(500);
+
+impl HandSnapshot {
+    pub fn valid_joint_count(&self) -> usize {
+        self.joints.iter().filter(|j| j.valid).count()
+    }
+
+    pub fn clear_active(&mut self) {
+        self.active = false;
+        self.last_updated = None;
+        self.aim_valid = false;
+        self.pinch_index = 0.0;
+        self.pinch_middle = 0.0;
+        self.pinch_ring = 0.0;
+        self.pinch_little = 0.0;
+        self.click_strength = 0.0;
+        self.grasp_value = 0.0;
+        self.poke_active = false;
+        self.joints = [HandJointPose::default(); HAND_JOINT_COUNT];
+    }
+
+    pub fn expire_if_stale(&mut self, now: Instant) {
+        if self.active {
+            let stale = self
+                .last_updated
+                .map(|t| now.saturating_duration_since(t) > HAND_STALE_TIMEOUT)
+                .unwrap_or(true);
+            if stale {
+                self.clear_active();
+            }
+        }
+    }
+
+    pub fn update_from_proto(&mut self, h: &HandJointLocations) {
+        self.timestamp_ns = h.timestamp_ns;
+        if !h.is_active {
+            self.clear_active();
+            return;
+        }
+
+        self.active = true;
+        self.last_updated = Some(Instant::now());
+        self.joints = [HandJointPose::default(); HAND_JOINT_COUNT];
+
+        // OpenXR XR_SPACE_LOCATION_POSITION_VALID_BIT (2) | ORIENTATION_VALID_BIT (1).
+        // If any joint carries non-zero flags, require both bits so occluded joints (flags == 0)
+        // never spike to origin (0, 0, 0). Only if all joints omit flags fall back to non-zero pos.
+        let any_flags = h.joint_locations.iter().any(|j| j.location_flags != 0);
+        for (i, j) in h.joint_locations.iter().take(HAND_JOINT_COUNT).enumerate() {
+            let Some(pose) = &j.pose else { continue };
+            let pos = pose
+                .position
+                .as_ref()
+                .map(|v| [sanitize_finite(v.x), sanitize_finite(v.y), sanitize_finite(v.z)])
+                .unwrap_or([0.0; 3]);
+            let rot = pose
+                .orientation
+                .as_ref()
+                .map(|q| sanitize_quat([q.x, q.y, q.z, q.w]))
+                .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+            let valid = if any_flags {
+                (j.location_flags & 0x3) == 0x3
+            } else {
+                pos[0].abs() + pos[1].abs() + pos[2].abs() > 1e-6
+            };
+            self.joints[i] = HandJointPose {
+                valid,
+                pos,
+                rot,
+                radius: sanitize_finite(j.radius).max(0.0),
+            };
+        }
+
+        self.aim_valid = false;
+        self.pinch_index = 0.0;
+        self.pinch_middle = 0.0;
+        self.pinch_ring = 0.0;
+        self.pinch_little = 0.0;
+        self.click_strength = 0.0;
+        self.grasp_value = 0.0;
+        self.poke_active = false;
+
+        if let Some(aim) = &h.aim_state {
+            self.pinch_index = sanitize_unit01(aim.pinch_strength_index);
+            self.pinch_middle = sanitize_unit01(aim.pinch_strength_middle);
+            self.pinch_ring = sanitize_unit01(aim.pinch_strength_ring);
+            self.pinch_little = sanitize_unit01(aim.pinch_strength_little);
+            self.click_strength = sanitize_unit01(aim.click_strength);
+            if let Some(p) = &aim.aim_pose {
+                if let Some(v) = &p.position {
+                    let apos = [sanitize_finite(v.x), sanitize_finite(v.y), sanitize_finite(v.z)];
+                    let non_zero = apos[0].abs() + apos[1].abs() + apos[2].abs() > 1e-6;
+                    let valid = (aim.status & 0x3) != 0 || (aim.status == 0 && non_zero);
+                    if valid {
+                        self.aim_pos = apos;
+                        self.aim_rot = p
+                            .orientation
+                            .as_ref()
+                            .map(|q| sanitize_quat([q.x, q.y, q.z, q.w]))
+                            .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                        self.aim_valid = true;
+                    }
+                }
+            }
+        }
+
+        if let Some(inter) = &h.interaction_state {
+            if let Some(pinch) = &inter.pinch {
+                if pinch.active {
+                    self.pinch_index = self.pinch_index.max(sanitize_unit01(pinch.value));
+                }
+                if !self.aim_valid && pinch.pose_valid {
+                    if let Some(p) = &pinch.pose {
+                        if let Some(v) = &p.position {
+                            self.aim_pos = [sanitize_finite(v.x), sanitize_finite(v.y), sanitize_finite(v.z)];
+                            self.aim_rot = p
+                                .orientation
+                                .as_ref()
+                                .map(|q| sanitize_quat([q.x, q.y, q.z, q.w]))
+                                .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                            self.aim_valid = true;
+                        }
+                    }
+                }
+            }
+            if let Some(aim_act) = &inter.aim_activate {
+                if aim_act.active {
+                    self.click_strength = self.click_strength.max(sanitize_unit01(aim_act.value));
+                }
+                if !self.aim_valid && aim_act.pose_valid {
+                    if let Some(p) = &aim_act.pose {
+                        if let Some(v) = &p.position {
+                            self.aim_pos = [sanitize_finite(v.x), sanitize_finite(v.y), sanitize_finite(v.z)];
+                            self.aim_rot = p
+                                .orientation
+                                .as_ref()
+                                .map(|q| sanitize_quat([q.x, q.y, q.z, q.w]))
+                                .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                            self.aim_valid = true;
+                        }
+                    }
+                }
+            }
+            if let Some(grasp) = &inter.grasp {
+                if grasp.active {
+                    self.grasp_value = sanitize_unit01(grasp.value);
+                }
+            }
+            if let Some(poke) = &inter.poke {
+                self.poke_active = poke.active && poke.value > 0.5;
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct VrTrackingState {
     pub hmd: PoseSnapshot,
@@ -127,6 +373,8 @@ pub struct VrTrackingState {
     pub face: FaceTrackingSnapshot,
     pub eye: EyeTrackingSnapshot,
     pub hand_tracking_active: bool,
+    pub left_hand: HandSnapshot,
+    pub right_hand: HandSnapshot,
 }
 
 impl Default for VrTrackingState {
@@ -160,6 +408,8 @@ impl Default for VrTrackingState {
             face: FaceTrackingSnapshot::default(),
             eye: EyeTrackingSnapshot::default(),
             hand_tracking_active: false,
+            left_hand: HandSnapshot::default(),
+            right_hand: HandSnapshot::default(),
         }
     }
 }
@@ -256,7 +506,12 @@ impl VrTrackingHub {
     }
 
     pub fn snapshot(&self) -> VrTrackingState {
-        self.state.read().unwrap().clone()
+        let mut snap = self.state.read().unwrap().clone();
+        let now = Instant::now();
+        snap.left_hand.expire_if_stale(now);
+        snap.right_hand.expire_if_stale(now);
+        snap.hand_tracking_active = snap.left_hand.active || snap.right_hand.active;
+        snap
     }
 
     pub fn update_clock_offset(&self, offset_us: i64) {
@@ -319,10 +574,26 @@ impl VrTrackingHub {
                 Some(SideType::KSideLeft) => {
                     st.left_controller.active = c.active;
                     st.left_controller.battery_percent = c.battery_percent;
+                    if !c.active {
+                        st.left_controller_pose.active = false;
+                        st.left_controller.state_bitmask = 0;
+                        st.left_controller.joystick_x = 0.0;
+                        st.left_controller.joystick_y = 0.0;
+                        st.left_controller.trigger = 0.0;
+                        st.left_controller.grip = 0.0;
+                    }
                 }
                 Some(SideType::KSideRight) => {
                     st.right_controller.active = c.active;
                     st.right_controller.battery_percent = c.battery_percent;
+                    if !c.active {
+                        st.right_controller_pose.active = false;
+                        st.right_controller.state_bitmask = 0;
+                        st.right_controller.joystick_x = 0.0;
+                        st.right_controller.joystick_y = 0.0;
+                        st.right_controller.trigger = 0.0;
+                        st.right_controller.grip = 0.0;
+                    }
                 }
                 _ => {}
             }
@@ -383,8 +654,40 @@ impl VrTrackingHub {
         self.broadcast_ipc();
     }
 
+    pub fn on_hand_tracking(&self, ev: &HandJointLocationsEvent) {
+        {
+            let mut st = self.state.write().unwrap();
+            for hand in &ev.hand_joints {
+                match SideType::try_from(hand.side_type).ok() {
+                    Some(SideType::KSideLeft) => st.left_hand.update_from_proto(hand),
+                    Some(SideType::KSideRight) => st.right_hand.update_from_proto(hand),
+                    _ => {}
+                }
+            }
+            st.hand_tracking_active = st.left_hand.active || st.right_hand.active;
+        }
+        self.broadcast_ipc();
+    }
+
     pub fn set_hand_tracking_active(&self, active: bool) {
-        self.state.write().unwrap().hand_tracking_active = active;
+        let mut st = self.state.write().unwrap();
+        st.hand_tracking_active = active;
+        if !active {
+            st.left_hand.clear_active();
+            st.right_hand.clear_active();
+        }
+    }
+
+    /// Clear transient VR controller & hand tracking active flags (called on VR stop or disconnect).
+    pub fn reset_tracking_inputs(&self) {
+        let mut st = self.state.write().unwrap();
+        st.left_controller_pose.active = false;
+        st.right_controller_pose.active = false;
+        st.left_controller = ControllerSnapshot::default();
+        st.right_controller = ControllerSnapshot::default();
+        st.hand_tracking_active = false;
+        st.left_hand.clear_active();
+        st.right_hand.clear_active();
     }
 
     fn broadcast_ipc(&self) {
