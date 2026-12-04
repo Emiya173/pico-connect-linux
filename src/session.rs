@@ -394,7 +394,7 @@ impl ServerConfig {
                 "superResolution": self.super_resolution,
                 "dpMode": self.effective_dp_mode(),
                 "faceTrackingMode": ft_mode,
-                "faceTrackingTransferProtocol": 0,
+                "faceTrackingTransferProtocol": if self.enable_face_tracking { 2 } else { 0 },
                 "controllerSensitivity": 25,
                 "hmdSensitivity": 33,
                 "performancePanel": self.performance_panel,
@@ -1248,7 +1248,12 @@ impl PeerSession {
         // state toggle events MUST be sent on the PICO Connect Switch channel (not VR EventStream).
         self.send_switch_notify(event_types::CHANGE_FACE_TRACKING_STATE, &ev)
             .await?;
-        info!(enable, mode = ?mode, "sent ChangeFaceTrackingStateEvent on Switch channel");
+        info!(
+            enable,
+            mode = ?mode,
+            wire_mode = ev.facial_simulation_mode,
+            "sent ChangeFaceTrackingStateEvent on Switch channel"
+        );
         Ok(())
     }
 

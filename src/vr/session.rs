@@ -32,8 +32,8 @@ use crate::proto::ps_rpc::{
 };
 use crate::transport::tcp::PeerSender;
 use crate::vr::face_tracking::{
-    EyeTrackingSnapshot, FaceTrackingSnapshot, OscFaceForwarder, VrcftOutputMode,
-    spawn_vrcft_oscquery_service,
+    EyeTrackingSnapshot, FaceTrackingSnapshot, OscFaceForwarder, OscQueryDiscoveryState,
+    VrcftOutputMode, spawn_vrcft_oscquery_service,
 };
 use crate::vr::steamvr_bridge::{
     ENCODED_MAGIC, EncodedEyePacketHeader, SteamVrShmReader, encoded_socket_path,
@@ -578,13 +578,14 @@ impl VrTrackingHub {
             steamvr_frames_captured: AtomicU64::new(0),
         });
 
-        // Background VRCFT / OSC forwarder + OSCQuery mDNS discovery
+        // Background VRCFT / OSC forwarder + bidirectional OSCQuery mDNS discovery
         let hub_weak = Arc::downgrade(&hub);
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let mut fwd_stop = osc_stop_rx.clone();
             rt.spawn(async move {
-                spawn_vrcft_oscquery_service(osc_stop_rx);
-                let mut fwd = OscFaceForwarder::new(default_osc, true);
+                let discovery = Arc::new(RwLock::new(OscQueryDiscoveryState::default()));
+                spawn_vrcft_oscquery_service(osc_stop_rx, Arc::clone(&discovery));
+                let mut fwd = OscFaceForwarder::new(default_osc, true, discovery);
                 loop {
                     tokio::select! {
                         res = fwd_stop.changed() => {
@@ -849,6 +850,13 @@ impl VrTrackingHub {
                 info!(
                     upper_valid = st.face.upper_valid,
                     lower_valid = st.face.lower_valid,
+                    weights = st.face.weights.len(),
+                    lips = st.face.lip_weights.len(),
+                    jaw_open = st.face.weight(7),
+                    smile_l = st.face.weight(19),
+                    blink_l = st.face.weight(28),
+                    blink_r = st.face.weight(38),
+                    tongue_out = st.face.weight(51),
                     "first HMD FacialSimulationDataEvent active"
                 );
             }
@@ -864,6 +872,10 @@ impl VrTrackingHub {
             st.eye.update_from_proto(ev);
             if !was_active && st.eye.active {
                 info!(
+                    left_open = st.eye.left_openness,
+                    right_open = st.eye.right_openness,
+                    left_dir = ?st.eye.left_gaze_dir,
+                    right_dir = ?st.eye.right_gaze_dir,
                     left_gaze = ?st.eye.left_gaze_2d,
                     right_gaze = ?st.eye.right_gaze_2d,
                     "first HMD EyeTrackingDataEvent active"

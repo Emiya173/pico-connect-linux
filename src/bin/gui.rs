@@ -1732,13 +1732,20 @@ impl PicoGuiApp {
                 ui.label(tr(lang, "面捕模式:", "Face Mode:"));
                 egui::ComboBox::from_id_salt("ft_mode_cb")
                     .selected_text(match self.cfg.face_tracking_mode {
-                        FaceTrackingMode::FaceOnly => tr(lang, "Mode 1: 52 红外表情", "Mode 1: 52 IR Face"),
-                        FaceTrackingMode::LipsOnly => tr(lang, "Mode 2: 20 音频唇动", "Mode 2: 20 Audio Lips"),
-                        FaceTrackingMode::HybridFaceAndLips => tr(lang, "Mode 3: 72 混合面捕+唇动 (推荐)", "Mode 3: 72 Hybrid Face+Lips"),
-                        FaceTrackingMode::FaceAndVisemes => tr(lang, "Mode 4: 面捕 + Viseme", "Mode 4: Face + Visemes"),
+                        FaceTrackingMode::FaceOnly => tr(lang, "Mode 1: 52 红外表情 (FT_only)", "Mode 1: 52 IR Face (FT_only)"),
+                        FaceTrackingMode::HybridFaceAndLips => tr(lang, "Mode 2: 72 混合面捕+唇动 (推荐)", "Mode 2: 72 Hybrid Face+Lips (Recommended)"),
+                        FaceTrackingMode::FaceAndLips => tr(lang, "Mode 4: 面捕 + 唇动 (无眼动位)", "Mode 4: Face + Lips (no eye bit)"),
+                        FaceTrackingMode::LipsOnly => tr(lang, "Mode 8: 20 音频唇动", "Mode 8: 20 Audio Lips"),
                         FaceTrackingMode::Disabled => tr(lang, "已关闭", "Disabled"),
                     })
                     .show_ui(ui, |ui| {
+                        changed |= ui
+                            .selectable_value(
+                                &mut self.cfg.face_tracking_mode,
+                                FaceTrackingMode::HybridFaceAndLips,
+                                tr(lang, "Mode 2: 72 混合面捕+唇动 (推荐)", "Mode 2: 72 Hybrid Face+Lips (Recommended)"),
+                            )
+                            .changed();
                         changed |= ui
                             .selectable_value(
                                 &mut self.cfg.face_tracking_mode,
@@ -1749,22 +1756,15 @@ impl PicoGuiApp {
                         changed |= ui
                             .selectable_value(
                                 &mut self.cfg.face_tracking_mode,
+                                FaceTrackingMode::FaceAndLips,
+                                tr(lang, "Mode 4: 面捕 + 唇动 (无眼动位)", "Mode 4: Face + Lips (no eye bit)"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .selectable_value(
+                                &mut self.cfg.face_tracking_mode,
                                 FaceTrackingMode::LipsOnly,
-                                tr(lang, "Mode 2: 20 音频唇动", "Mode 2: 20 Audio Lips"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .selectable_value(
-                                &mut self.cfg.face_tracking_mode,
-                                FaceTrackingMode::HybridFaceAndLips,
-                                tr(lang, "Mode 3: 72 混合面捕+唇动 (推荐)", "Mode 3: 72 Hybrid Face+Lips (Recommended)"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .selectable_value(
-                                &mut self.cfg.face_tracking_mode,
-                                FaceTrackingMode::FaceAndVisemes,
-                                tr(lang, "Mode 4: 面捕 + Viseme", "Mode 4: Face + Visemes"),
+                                tr(lang, "Mode 8: 20 音频唇动", "Mode 8: 20 Audio Lips"),
                             )
                             .changed();
                     });

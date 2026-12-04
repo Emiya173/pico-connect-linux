@@ -165,8 +165,8 @@ struct Args {
     #[arg(long)]
     no_face_tracking: bool,
 
-    /// PICO Face Tracking mode (1=Face52, 2=Lips20, 3=Hybrid72, 4=Face+Visemes)
-    #[arg(long, default_value_t = 3)]
+    /// PICO Face Tracking mode (1=Face52, 2=HybridFace+Lips+Eye, 4=Face+Lips, 8=LipsOnly)
+    #[arg(long, default_value_t = 2)]
     face_mode: i32,
 
     /// Disable PICO Eye Tracking
@@ -258,8 +258,9 @@ async fn main() -> anyhow::Result<()> {
 
     let face_mode = match args.face_mode {
         1 => FaceTrackingMode::FaceOnly,
-        2 => FaceTrackingMode::LipsOnly,
-        4 => FaceTrackingMode::FaceAndVisemes,
+        2 => FaceTrackingMode::HybridFaceAndLips,
+        4 => FaceTrackingMode::FaceAndLips,
+        8 => FaceTrackingMode::LipsOnly,
         _ => FaceTrackingMode::HybridFaceAndLips,
     };
 

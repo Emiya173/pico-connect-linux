@@ -306,7 +306,7 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
     assert_eq!(cfg_json["game"]["superResolution"], true);
     assert!((cfg_json["game"]["sharpenRate"].as_f64().unwrap() - 0.80).abs() < 1e-6);
     assert_eq!(cfg_json["game"]["bitrateMbps"], 500);
-    assert_eq!(cfg_json["game"]["faceTrackingMode"], 3);
+    assert_eq!(cfg_json["game"]["faceTrackingMode"], 2);
     assert_eq!(cfg_json["connect"]["autoKmReverseControl"], true);
     assert_eq!(cfg_json["audio"]["output"], "both");
     // Still in scanning/permission stage — not connected yet!
@@ -752,7 +752,7 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
                         let ev =
                             ChangeFaceTrackingStateEvent::decode(em.contents.as_slice()).unwrap();
                         assert!(ev.enable_flag);
-                        assert_eq!(ev.facial_simulation_mode, 3);
+                        assert_eq!(ev.facial_simulation_mode, 2);
                         got_ft_enable = true;
                     }
                     event_types::CHANGE_EYE_TRACKING_STATE => {
