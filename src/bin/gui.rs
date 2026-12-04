@@ -732,15 +732,15 @@ impl PicoGuiApp {
                         let mut vr_res_changed = false;
                         ui.horizontal_wrapped(|ui| {
                             for (preset, label, w, h) in [
-                                ("smooth", "Smooth 1440²", 1440, 1440),
-                                ("sd", "SD 1680²", 1680, 1680),
-                                ("hd", "HD 1920²", 1920, 1920),
-                                ("ultra", "Ultra 2160²", 2160, 2160),
-                                ("uhd", "UHD 2560²", 2560, 2560),
-                                ("uhdplus", "UHD+ 2736²", 2736, 2736),
-                                ("legend", "Legend 3120²", 3120, 3120),
-                                ("legendplus", "Legend+ 3456²", 3456, 3456),
-                                ("legendplus", "Space Pro 3840×3552", 3840, 3552),
+                                ("smooth", "Smooth 1728²", 1728, 1728),
+                                ("sd", "SD 1920²", 1920, 1920),
+                                ("hd", "HD 2208²", 2208, 2208),
+                                ("ultra", "Ultra 2592²", 2592, 2592),
+                                ("uhd", "UHD 3120²", 3120, 3120),
+                                ("uhdplus", "UHD+ 3480²", 3480, 3480),
+                                ("legend", "Legend 4320²", 4320, 4320),
+                                ("legendplus", "Legend+ 5184²", 5184, 5184),
+                                ("legendplus", "DP Max 5600×5176", 5600, 5176),
                             ] {
                                 let selected = self.cfg.vr_width == w && self.cfg.vr_height == h;
                                 if ui.selectable_label(selected, label).clicked() {

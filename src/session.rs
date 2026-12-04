@@ -162,8 +162,8 @@ impl Default for ServerConfig {
             capture_source: CaptureSource::Auto,
             desktop_fps: 60,
             desktop_bitrate_kbps: 30_000,
-            vr_width: 2160,
-            vr_height: 2160,
+            vr_width: 2592,
+            vr_height: 2592,
             vr_fps: 90,
             vr_bitrate_kbps: 150_000,
             vr_resolution_preset: "ultra".to_string(),
@@ -2161,6 +2161,27 @@ impl PeerSession {
             },
         );
 
+        // H.264/AVC hardware encoders cap at 4096x4096; preserve full SteamVR render_width/height
+        // while proportionally capping the encoded stream dimensions when codec is H.264.
+        let (enc_w, enc_h) = if self.cfg.codec == VideoCodecType::KH264
+            && (self.vr_driver_width > 4096 || self.vr_driver_height > 4096)
+        {
+            let max_dim = self.vr_driver_width.max(self.vr_driver_height) as f64;
+            let scale = 4096.0 / max_dim;
+            let w = ((self.vr_driver_width as f64 * scale).floor() as u32).clamp(320, 4096) & !1;
+            let h = ((self.vr_driver_height as f64 * scale).floor() as u32).clamp(320, 4096) & !1;
+            warn!(
+                render_w = self.vr_driver_width,
+                render_h = self.vr_driver_height,
+                enc_w = w,
+                enc_h = h,
+                "H.264 codec capped encode resolution to 4096 max (switch to H.265/AV1 for 4320+/5184+)"
+            );
+            (w, h)
+        } else {
+            (self.vr_driver_width, self.vr_driver_height)
+        };
+
         let mut video_streams = Vec::with_capacity(2);
         for (eye_name, vch) in [("left_eye", left_ch), ("right_eye", right_ch)] {
             video_streams.push(VideoStream {
@@ -2168,8 +2189,8 @@ impl PeerSession {
                 description: eye_name.as_bytes().to_vec(),
                 video_codec_config: Some(VideoCodecConfig {
                     video_codec_type: self.cfg.codec as i32,
-                    width: self.vr_driver_width as i32,
-                    height: self.vr_driver_height as i32,
+                    width: enc_w as i32,
+                    height: enc_h as i32,
                     bitrate_kbps: per_eye_bitrate as i32,
                     fps: encode_fps as i32,
                     slice_enabled: false,
@@ -2189,8 +2210,8 @@ impl PeerSession {
                 }),
                 render_width: self.vr_driver_width as i32,
                 render_height: self.vr_driver_height as i32,
-                effective_width: self.vr_driver_width as i32,
-                effective_height: self.vr_driver_height as i32,
+                effective_width: enc_w as i32,
+                effective_height: enc_h as i32,
                 alpha_extension: false,
                 depth_layout_mode: 0,
                 alpha_transmission_mode: 0,
@@ -2239,8 +2260,8 @@ impl PeerSession {
 
         // Only spawn encoders & audio after SetStreamingSessionParamRequest is transmitted
         let per_eye_enc_cfg = VideoEncoderConfig {
-            width: self.vr_driver_width,
-            height: self.vr_driver_height,
+            width: enc_w,
+            height: enc_h,
             fps: encode_fps,
             bitrate_kbps: per_eye_bitrate,
             codec: self.cfg.codec,
