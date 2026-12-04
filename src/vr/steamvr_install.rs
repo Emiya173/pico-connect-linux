@@ -45,6 +45,24 @@ pub fn installed_vk_layer_json() -> PathBuf {
     home_dir().join(".local/share/vulkan/implicit_layer.d/VkLayer_pico_connect.json")
 }
 
+pub fn driver_config_path() -> PathBuf {
+    pico_data_dir().join("driver-config.txt")
+}
+
+/// Persist per-eye render resolution & refresh rate for `driver_pico_linux.so` to read on
+/// SteamVR startup (supports up to 8192x8192 per eye).
+pub fn write_driver_display_config(eye_width: u32, eye_height: u32, fps: u32) -> Result<()> {
+    let w = eye_width.clamp(320, 8192) & !1;
+    let h = eye_height.clamp(320, 8192) & !1;
+    let f = fps.clamp(30, 144);
+    let path = driver_config_path();
+    let tmp = path.with_extension("txt.tmp");
+    let body = format!("width={w}\nheight={h}\nfps={f}\n");
+    fs::write(&tmp, body)?;
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
 /// Locate pre-built C++ driver `.so` next to current executable or in `./steamvr-driver/build/`.
 pub fn find_built_so(filename: &str) -> Option<PathBuf> {
     let mut candidates = Vec::new();

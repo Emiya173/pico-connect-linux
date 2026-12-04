@@ -41,10 +41,12 @@
 namespace {
 
 constexpr uint32_t kBridgeMagic = 0x5049434Fu; // "PICO"
-constexpr uint32_t kBridgeVersion = 2u;
+constexpr uint32_t kBridgeVersion = 3u;
 constexpr uint32_t kShmMagic = 0x50564B46u;    // "PVKF"
 constexpr size_t kShmHeaderSize = 128;
-constexpr size_t kShmSlotCapacity = 42 * 1024 * 1024;
+// 256 MiB stereo RGBA8 SHM slot (supports up to 5792x5792 per eye raw, plus GPU blit-downscale
+// for even higher 6xxx/8xxx SteamVR supersampled swapchains without ever dropping frames).
+constexpr size_t kShmSlotCapacity = 256u * 1024u * 1024u;
 constexpr size_t kShmTotalSize = kShmHeaderSize + kShmSlotCapacity;
 constexpr size_t kHandJointCount = 26;
 constexpr size_t kOpenVrBoneCount = 31;
@@ -67,7 +69,7 @@ struct BridgeHandData {
 };
 static_assert(sizeof(BridgeHandData) == 792, "BridgeHandData must be 792 bytes");
 
-// Must match `BridgeTrackingPacket` in `src/vr/steamvr_bridge.rs` (1848 bytes).
+// Must match `BridgeTrackingPacket` in `src/vr/steamvr_bridge.rs` (1856 bytes).
 struct BridgeTrackingPacket {
     uint32_t magic;
     uint32_t version;
@@ -79,8 +81,10 @@ struct BridgeTrackingPacket {
     float hmd_ang_vel[3];
     float ipd;
     float refresh_rate;
-    float left_fov[4];  // left, right, up, down
-    float right_fov[4]; // left, right, up, down
+    uint32_t eye_width;
+    uint32_t eye_height;
+    float left_fov[4];
+    float right_fov[4];
     uint32_t left_active;
     float left_pos[3];
     float left_rot[4];
@@ -104,7 +108,7 @@ struct BridgeTrackingPacket {
     BridgeHandData left_hand;
     BridgeHandData right_hand;
 };
-static_assert(sizeof(BridgeTrackingPacket) == 1848, "BridgeTrackingPacket must be 1848 bytes");
+static_assert(sizeof(BridgeTrackingPacket) == 1856, "BridgeTrackingPacket must be 1856 bytes");
 
 struct BridgeHapticPacket {
     uint32_t magic;
@@ -153,6 +157,25 @@ std::string GetDataDir() {
 
 std::string GetBridgeSocketPath() { return GetDataDir() + "/vr-bridge.sock"; }
 std::string GetShmFramePath() { return GetDataDir() + "/vr-frames.shm"; }
+std::string GetDriverConfigPath() { return GetDataDir() + "/driver-config.txt"; }
+
+void LoadDriverDisplayConfig(uint32_t& eye_w, uint32_t& eye_h, float& fps) {
+    FILE* f = std::fopen(GetDriverConfigPath().c_str(), "r");
+    if (!f) return;
+    char line[128]{};
+    while (std::fgets(line, sizeof(line), f)) {
+        uint32_t val_u = 0;
+        float val_f = 0.0f;
+        if (std::sscanf(line, "width=%u", &val_u) == 1 && val_u >= 320 && val_u <= 8192) {
+            eye_w = val_u & ~1u;
+        } else if (std::sscanf(line, "height=%u", &val_u) == 1 && val_u >= 320 && val_u <= 8192) {
+            eye_h = val_u & ~1u;
+        } else if (std::sscanf(line, "fps=%f", &val_f) == 1 && val_f >= 30.0f && val_f <= 144.0f) {
+            fps = val_f;
+        }
+    }
+    std::fclose(f);
+}
 
 int64_t NowNs() {
     auto now = std::chrono::steady_clock::now().time_since_epoch();
@@ -275,6 +298,12 @@ public:
     }
 
     bool IsReady() const { return ready_; }
+    void SetTargetEyeSize(uint32_t w, uint32_t h) {
+        if (w >= 320 && w <= 8192 && h >= 320 && h <= 8192) {
+            target_eye_w_.store(w & ~1u, std::memory_order_relaxed);
+            target_eye_h_.store(h & ~1u, std::memory_order_relaxed);
+        }
+    }
     bool HasAdapterLuid(uint64_t* out_luid) const {
         if (has_luid_ && out_luid) {
             *out_luid = adapter_luid_;
@@ -462,30 +491,49 @@ public:
         uint32_t l_h = span_dim(tl->height, active->left_bounds.vMin, active->left_bounds.vMax);
         uint32_t r_w = span_dim(tr->width, active->right_bounds.uMin, active->right_bounds.uMax);
         uint32_t r_h = span_dim(tr->height, active->right_bounds.vMin, active->right_bounds.vMax);
-        uint32_t eye_w = std::min(l_w, r_w);
-        uint32_t eye_h = std::min(l_h, r_h);
-        uint32_t total_w = eye_w * 2;
-        uint32_t stride = total_w * 4;
-        size_t bytes = static_cast<size_t>(stride) * eye_h;
+        uint32_t src_eye_w = std::min(l_w, r_w);
+        uint32_t src_eye_h = std::min(l_h, r_h);
+        if (src_eye_w < 4 || src_eye_h < 4) return;
+
+        // If SteamVR renders above our encoder's target resolution (e.g. 6xxx+ per-eye SSAA),
+        // downscale on the GPU via vkCmdBlitImage before PCIe readback so bandwidth stays fast.
+        uint32_t eye_w = src_eye_w;
+        uint32_t eye_h = src_eye_h;
+        const uint32_t tgt_w = target_eye_w_.load(std::memory_order_relaxed);
+        const uint32_t tgt_h = target_eye_h_.load(std::memory_order_relaxed);
+        if (tgt_w >= 320 && tgt_h >= 320 && (eye_w > tgt_w || eye_h > tgt_h)) {
+            eye_w = std::min(eye_w, tgt_w) & ~1u;
+            eye_h = std::min(eye_h, tgt_h) & ~1u;
+        }
+        size_t bytes = static_cast<size_t>(eye_w) * 2u * 4u * static_cast<size_t>(eye_h);
+        if (bytes > kShmSlotCapacity) {
+            double scale = std::sqrt(static_cast<double>(kShmSlotCapacity) / static_cast<double>(bytes));
+            eye_w = std::max<uint32_t>(4u, static_cast<uint32_t>(std::floor(eye_w * scale)) & ~1u);
+            eye_h = std::max<uint32_t>(4u, static_cast<uint32_t>(std::floor(eye_h * scale)) & ~1u);
+            bytes = static_cast<size_t>(eye_w) * 2u * 4u * static_cast<size_t>(eye_h);
+        }
+        uint32_t total_w = eye_w * 2u;
+        uint32_t stride = total_w * 4u;
         if (eye_w < 4 || eye_h < 4 || bytes > kShmSlotCapacity) return;
 
         // Determine if we must blit-convert into our RGBA8 resolve image (for R16G16B16A16_SFLOAT,
-        // non-identity UV bounds / vertical flips, shared SBS texture, or mismatched eye formats).
+        // non-identity UV bounds / vertical flips, GPU downscaling, shared SBS texture, or mismatched formats).
         auto is_identity_bounds = [](const vr::VRTextureBounds_t& b) {
             return std::fabs(b.uMin - 0.0f) < 1e-4f && std::fabs(b.uMax - 1.0f) < 1e-4f &&
                    std::fabs(b.vMin - 0.0f) < 1e-4f && std::fabs(b.vMax - 1.0f) < 1e-4f;
         };
         const bool same_image = (tl->image == tr->image);
+        const bool resized = (eye_w != src_eye_w) || (eye_h != src_eye_h);
         const bool need_blit =
-            same_image ||
+            same_image || resized ||
             !Is4BppFormat(tl->format) || !Is4BppFormat(tr->format) ||
             (IsBgraFormat(tl->format) != IsBgraFormat(tr->format)) ||
             !is_identity_bounds(active->left_bounds) || !is_identity_bounds(active->right_bounds);
 
         const bool use_blit = need_blit && has_graphics_queue_ && pfn_cmd_blit_img_ &&
                               EnsureResolveImageLocked(total_w, eye_h);
-        if (!use_blit && (!Is4BppFormat(tl->format) || !Is4BppFormat(tr->format))) {
-            // Never fall back to a 4-BPP direct copy for 8-BPP/non-4BPP textures (e.g. R16G16B16A16_SFLOAT)
+        if (!use_blit && (resized || !Is4BppFormat(tl->format) || !Is4BppFormat(tr->format))) {
+            // Never fall back to a 4-BPP direct copy for resized or non-4BPP textures
             return;
         }
         if (!use_blit && (eye_w > tl->width || eye_h > tl->height || eye_w > tr->width || eye_h > tr->height)) {
@@ -1169,6 +1217,8 @@ private:
 
     int shm_fd_ = -1;
     uint8_t* shm_ptr_ = nullptr;
+    std::atomic<uint32_t> target_eye_w_{0};
+    std::atomic<uint32_t> target_eye_h_{0};
 
     std::unordered_map<vr::SharedTextureHandle_t, ImportedTex> textures_;
     std::vector<SwapSet> swap_sets_;
@@ -1221,6 +1271,7 @@ public:
     PicoHmdDevice(uint32_t eye_w, uint32_t eye_h, float fps)
         : eye_w_(eye_w), eye_h_(eye_h), fps_(fps) {
         pose_ = MakePose(false, nullptr, nullptr, nullptr, nullptr);
+        direct_vk_.SetTargetEyeSize(eye_w, eye_h);
     }
 
     vr::EVRInitError Activate(uint32_t unObjectId) override {
@@ -1301,6 +1352,12 @@ public:
                 new_fps = pkt.refresh_rate;
                 fps_changed = true;
             }
+            if (pkt.eye_width >= 320 && pkt.eye_width <= 8192 &&
+                pkt.eye_height >= 320 && pkt.eye_height <= 8192) {
+                eye_w_ = pkt.eye_width & ~1u;
+                eye_h_ = pkt.eye_height & ~1u;
+                direct_vk_.SetTargetEyeSize(eye_w_, eye_h_);
+            }
             for (int i = 0; i < 4; ++i) {
                 left_fov_[i] = pkt.left_fov[i];
                 right_fov_[i] = pkt.right_fov[i];
@@ -1317,6 +1374,7 @@ public:
 
     // IVRDisplayComponent
     void GetWindowBounds(int32_t* pnX, int32_t* pnY, uint32_t* pnWidth, uint32_t* pnHeight) override {
+        std::lock_guard<std::mutex> lk(mu_);
         *pnX = 0;
         *pnY = 0;
         *pnWidth = eye_w_ * 2;
@@ -1327,12 +1385,14 @@ public:
     bool IsDisplayRealDisplay() override { return false; }
 
     void GetRecommendedRenderTargetSize(uint32_t* pnWidth, uint32_t* pnHeight) override {
+        std::lock_guard<std::mutex> lk(mu_);
         *pnWidth = eye_w_;
         *pnHeight = eye_h_;
     }
 
     void GetEyeOutputViewport(vr::EVREye eEye, uint32_t* pnX, uint32_t* pnY,
                               uint32_t* pnWidth, uint32_t* pnHeight) override {
+        std::lock_guard<std::mutex> lk(mu_);
         *pnY = 0;
         *pnWidth = eye_w_;
         *pnHeight = eye_h_;
@@ -1766,7 +1826,12 @@ public:
     vr::EVRInitError Init(vr::IVRDriverContext* pDriverContext) override {
         VR_INIT_SERVER_DRIVER_CONTEXT(pDriverContext);
 
-        hmd_ = new PicoHmdDevice(1920, 1920, 90.0f);
+        uint32_t eye_w = 2160;
+        uint32_t eye_h = 2160;
+        float fps = 90.0f;
+        LoadDriverDisplayConfig(eye_w, eye_h, fps);
+
+        hmd_ = new PicoHmdDevice(eye_w, eye_h, fps);
         left_ctrl_ = new PicoControllerDevice(true);
         right_ctrl_ = new PicoControllerDevice(false);
 

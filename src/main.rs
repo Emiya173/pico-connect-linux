@@ -15,6 +15,7 @@ use pico_connect_linux::vr::face_tracking::{FaceTrackingMode, VrcftOutputMode};
 use pico_connect_linux::vr::session::{VrFrameSource, VrTrackingHub};
 use pico_connect_linux::vr::steamvr_install::{
     inspect_steamvr_status, install_and_register_steamvr, unregister_steamvr,
+    write_driver_display_config,
 };
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -96,12 +97,12 @@ struct Args {
     #[arg(long, default_value_t = 25_000)]
     desktop_bitrate: u32,
 
-    /// VR per-eye width
-    #[arg(long, default_value_t = 1920)]
+    /// VR per-eye width (up to 8192)
+    #[arg(long, default_value_t = 2160)]
     vr_width: u32,
 
-    /// VR per-eye height
-    #[arg(long, default_value_t = 1920)]
+    /// VR per-eye height (up to 8192)
+    #[arg(long, default_value_t = 2160)]
     vr_height: u32,
 
     /// VR target FPS (72 / 90 / 120)
@@ -221,6 +222,7 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
     if args.install_steamvr {
+        let _ = write_driver_display_config(args.vr_width, args.vr_height, args.vr_fps);
         let msg = install_and_register_steamvr(args.with_vk_layer)?;
         println!("{msg}");
         let st = inspect_steamvr_status();

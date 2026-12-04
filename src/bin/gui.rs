@@ -36,7 +36,7 @@ use pico_connect_linux::vr::face_tracking::{
 use pico_connect_linux::vr::session::{VrFrameSource, VrTrackingHub};
 use pico_connect_linux::vr::steamvr_install::{
     SteamVrStatus, inspect_steamvr_status, install_and_register_steamvr, launch_steamvr,
-    unregister_steamvr,
+    unregister_steamvr, write_driver_display_config,
 };
 
 const BG_APP: Color32 = Color32::from_rgb(17, 20, 27);
@@ -727,24 +727,45 @@ impl PicoGuiApp {
                     });
                     ui.end_row();
 
-                    ui.label(tr(lang, "VR 单眼分辨率 (官方8档):", "VR Per-Eye Resolution (8 Presets):"));
-                    ui.horizontal_wrapped(|ui| {
-                        for (preset, label, w, h) in [
-                            ("smooth", "Smooth 1440²", 1440, 1440),
-                            ("sd", "SD 1680²", 1680, 1680),
-                            ("hd", "HD 1920²", 1920, 1920),
-                            ("ultra", "Ultra 2160²", 2160, 2160),
-                            ("uhd", "UHD 2560²", 2560, 2560),
-                            ("uhdplus", "UHD+ 2736²", 2736, 2736),
-                            ("legend", "Legend 3120²", 3120, 3120),
-                            ("legendplus", "Legend+ 3456²", 3456, 3456),
-                        ] {
-                            let selected = self.cfg.vr_width == w && self.cfg.vr_height == h;
-                            if ui.selectable_label(selected, label).clicked() {
-                                self.cfg.vr_width = w;
-                                self.cfg.vr_height = h;
-                                self.cfg.vr_resolution_preset = preset.to_string();
+                    ui.label(tr(lang, "VR 单眼分辨率 (官方档位/自定义):", "VR Per-Eye Resolution (Presets / Custom):"));
+                    ui.vertical(|ui| {
+                        let mut vr_res_changed = false;
+                        ui.horizontal_wrapped(|ui| {
+                            for (preset, label, w, h) in [
+                                ("smooth", "Smooth 1440²", 1440, 1440),
+                                ("sd", "SD 1680²", 1680, 1680),
+                                ("hd", "HD 1920²", 1920, 1920),
+                                ("ultra", "Ultra 2160²", 2160, 2160),
+                                ("uhd", "UHD 2560²", 2560, 2560),
+                                ("uhdplus", "UHD+ 2736²", 2736, 2736),
+                                ("legend", "Legend 3120²", 3120, 3120),
+                                ("legendplus", "Legend+ 3456²", 3456, 3456),
+                                ("legendplus", "Space Pro 3840×3552", 3840, 3552),
+                            ] {
+                                let selected = self.cfg.vr_width == w && self.cfg.vr_height == h;
+                                if ui.selectable_label(selected, label).clicked() {
+                                    self.cfg.vr_width = w;
+                                    self.cfg.vr_height = h;
+                                    self.cfg.vr_resolution_preset = preset.to_string();
+                                    vr_res_changed = true;
+                                }
                             }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(tr(lang, "自定义单眼:", "Custom Per-Eye:")).size(11.5).color(TEXT_MUTED));
+                            vr_res_changed |= ui
+                                .add(egui::DragValue::new(&mut self.cfg.vr_width).range(320..=8192).speed(16).suffix(" W"))
+                                .changed();
+                            ui.label("×");
+                            vr_res_changed |= ui
+                                .add(egui::DragValue::new(&mut self.cfg.vr_height).range(320..=8192).speed(16).suffix(" H"))
+                                .changed();
+                        });
+                        if vr_res_changed {
+                            self.cfg.vr_width = self.cfg.vr_width.clamp(320, 8192) & !1;
+                            self.cfg.vr_height = self.cfg.vr_height.clamp(320, 8192) & !1;
+                            self.vr_hub.set_render_resolution(self.cfg.vr_width, self.cfg.vr_height);
+                            let _ = write_driver_display_config(self.cfg.vr_width, self.cfg.vr_height, self.cfg.vr_fps);
                         }
                     });
                     ui.end_row();
@@ -757,6 +778,8 @@ impl PicoGuiApp {
                                 .clicked()
                             {
                                 self.cfg.vr_fps = fps;
+                                self.vr_hub.set_refresh_rate(fps as f32);
+                                let _ = write_driver_display_config(self.cfg.vr_width, self.cfg.vr_height, self.cfg.vr_fps);
                             }
                         }
                     });
@@ -2003,6 +2026,7 @@ impl PicoGuiApp {
                     ))
                     .clicked()
                 {
+                    let _ = write_driver_display_config(self.cfg.vr_width, self.cfg.vr_height, self.cfg.vr_fps);
                     match install_and_register_steamvr(false) {
                         Ok(msg) => {
                             self.poll_steamvr_status_async();
@@ -2015,6 +2039,7 @@ impl PicoGuiApp {
                     .button(tr(lang, "安装 + 旧版 Vulkan Layer", "Install + Legacy Vulkan Layer"))
                     .clicked()
                 {
+                    let _ = write_driver_display_config(self.cfg.vr_width, self.cfg.vr_height, self.cfg.vr_fps);
                     match install_and_register_steamvr(true) {
                         Ok(msg) => {
                             self.poll_steamvr_status_async();

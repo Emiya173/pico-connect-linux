@@ -24,12 +24,13 @@ use crate::proto::ps_rpc::{ControllerVibrationEvent, SideType};
 use crate::vr::session::{HAND_JOINT_COUNT, HandSnapshot, VrTrackingHub};
 
 pub const BRIDGE_MAGIC: u32 = 0x5049_434F; // "PICO"
-pub const BRIDGE_VERSION: u32 = 2;
+pub const BRIDGE_VERSION: u32 = 3;
 pub const SHM_MAGIC: u32 = 0x5056_4B46; // "PVKF" (PICO Vulkan Frame)
-pub const SHM_MAX_W: usize = 5120;
-pub const SHM_MAX_H: usize = 2560;
-/// 40 MiB max single RGBA frame slot (supports up to 2x 2560x2048 side-by-side)
-pub const SHM_SLOT_CAPACITY: usize = 42 * 1024 * 1024;
+pub const SHM_MAX_W: usize = 16384;
+pub const SHM_MAX_H: usize = 8192;
+/// 256 MiB stereo RGBA8 frame slot (supports up to 5792x5792 per eye raw, plus GPU blit-downscale
+/// inside `driver_pico_linux.so` for even higher 6xxx/8xxx SteamVR supersampled swapchains).
+pub const SHM_SLOT_CAPACITY: usize = 256 * 1024 * 1024;
 pub const SHM_HEADER_SIZE: usize = 128;
 pub const SHM_TOTAL_SIZE: usize = SHM_HEADER_SIZE + SHM_SLOT_CAPACITY;
 
@@ -116,7 +117,7 @@ impl From<&HandSnapshot> for BridgeHandData {
     }
 }
 
-/// Binary tracking packet sent from Rust server -> C++ `driver_pico_linux.so` over `vr-bridge.sock` (1848 bytes).
+/// Binary tracking packet sent from Rust server -> C++ `driver_pico_linux.so` over `vr-bridge.sock` (1856 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BridgeTrackingPacket {
@@ -132,6 +133,8 @@ pub struct BridgeTrackingPacket {
     // Display & optics
     pub ipd: f32,
     pub refresh_rate: f32,
+    pub eye_width: u32,
+    pub eye_height: u32,
     pub left_fov: [f32; 4],  // left, right, up, down (tan or rad)
     pub right_fov: [f32; 4], // left, right, up, down
     // Left controller
@@ -275,6 +278,8 @@ pub fn spawn_steamvr_driver_bridge(
                                                 hmd_ang_vel: snap.hmd.angular_velocity,
                                                 ipd: snap.ipd,
                                                 refresh_rate: snap.refresh_rate.clamp(60.0, 144.0),
+                                                eye_width: snap.render_eye_width.clamp(320, 8192) & !1,
+                                                eye_height: snap.render_eye_height.clamp(320, 8192) & !1,
                                                 left_fov: [
                                                     snap.left_fov.left,
                                                     snap.left_fov.right,
@@ -495,7 +500,7 @@ mod tests {
     #[test]
     fn bridge_abi_struct_sizes_match_cpp() {
         assert_eq!(std::mem::size_of::<BridgeHandData>(), 792);
-        assert_eq!(std::mem::size_of::<BridgeTrackingPacket>(), 1848);
+        assert_eq!(std::mem::size_of::<BridgeTrackingPacket>(), 1856);
         assert_eq!(std::mem::size_of::<BridgeHapticPacket>(), 20);
         assert_eq!(std::mem::size_of::<ShmFrameHeader>(), 128);
     }

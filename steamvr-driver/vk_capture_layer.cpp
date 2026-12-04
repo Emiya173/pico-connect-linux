@@ -34,7 +34,7 @@ namespace {
 
 constexpr uint32_t kShmMagic = 0x50564B46u; // "PVKF"
 constexpr size_t kShmHeaderSize = 128;
-constexpr size_t kShmSlotCapacity = 42u * 1024u * 1024u;
+constexpr size_t kShmSlotCapacity = 256u * 1024u * 1024u;
 constexpr size_t kShmTotalSize = kShmHeaderSize + kShmSlotCapacity;
 
 struct ShmFrameHeader {

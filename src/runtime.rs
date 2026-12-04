@@ -24,6 +24,7 @@ use crate::transport::usb::spawn_usb_watcher;
 use crate::vr::face_tracking::FaceTrackingMode;
 use crate::vr::session::VrTrackingHub;
 use crate::vr::steamvr_bridge::spawn_steamvr_driver_bridge;
+use crate::vr::steamvr_install::write_driver_display_config;
 
 const MAX_LOG_LINES: usize = 250;
 
@@ -215,6 +216,8 @@ pub async fn start_server_runtime(
     vr_hub.set_osc_config(cfg.osc_enabled, cfg.osc_target);
     vr_hub.set_vrcft_mode(cfg.vrcft_output_mode);
     vr_hub.set_refresh_rate(cfg.vr_fps as f32);
+    vr_hub.set_render_resolution(cfg.vr_width, cfg.vr_height);
+    let _ = write_driver_display_config(cfg.vr_width, cfg.vr_height, cfg.vr_fps);
 
     let vdisp_mgr = VirtualDisplayManager::new();
 

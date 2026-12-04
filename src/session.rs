@@ -82,6 +82,7 @@ use crate::runtime::{ConnectedPeerInfo, RuntimeState, TrackingControlCmd, push_r
 use crate::transport::{CHANNEL_RPC_MAIN, TransportPacket, tcp::PeerSender};
 use crate::vr::face_tracking::{FaceTrackingMode, VrcftOutputMode};
 use crate::vr::session::{VrFrameSource, VrTrackingHub, spawn_vr_stereo_streamer};
+use crate::vr::steamvr_install::write_driver_display_config;
 
 fn now_us() -> i64 {
     SystemTime::now()
@@ -365,8 +366,8 @@ impl PeerSession {
         tracking_cmd_rx: Option<broadcast::Receiver<TrackingControlCmd>>,
         stop_rx: Option<watch::Receiver<bool>>,
     ) -> Self {
-        let vr_w = (cfg.vr_width.clamp(320, 4096)) & !1;
-        let vr_h = (cfg.vr_height.clamp(320, 4096)) & !1;
+        let vr_w = (cfg.vr_width.clamp(320, 8192)) & !1;
+        let vr_h = (cfg.vr_height.clamp(320, 8192)) & !1;
         let vr_fps = cfg.vr_fps.clamp(30, 144);
         let initial_displays = status
             .as_ref()
@@ -1523,15 +1524,22 @@ impl PeerSession {
             event_types::INITIALIZE_STEAMVR_DRIVER_REQ => {
                 let req = InitializeSteamVrDriverRequest::decode(em.contents.as_slice())?;
                 if req.width > 0 {
-                    self.vr_driver_width = (req.width as u32).clamp(320, 4096) & !1;
+                    self.vr_driver_width = (req.width as u32).clamp(320, 8192) & !1;
                 }
                 if req.height > 0 {
-                    self.vr_driver_height = (req.height as u32).clamp(320, 4096) & !1;
+                    self.vr_driver_height = (req.height as u32).clamp(320, 8192) & !1;
                 }
                 if req.frame_rate > 0 {
                     self.vr_driver_fps = (req.frame_rate as u32).clamp(30, 144);
                 }
                 self.vr_hub.set_refresh_rate(self.vr_driver_fps as f32);
+                self.vr_hub
+                    .set_render_resolution(self.vr_driver_width, self.vr_driver_height);
+                let _ = write_driver_display_config(
+                    self.vr_driver_width,
+                    self.vr_driver_height,
+                    self.vr_driver_fps,
+                );
                 info!(
                     w = self.vr_driver_width,
                     h = self.vr_driver_height,
@@ -1650,6 +1658,11 @@ impl PeerSession {
                     if ev.frame_rate > 0 {
                         self.vr_driver_fps = (ev.frame_rate as u32).clamp(30, 144);
                         self.vr_hub.set_refresh_rate(self.vr_driver_fps as f32);
+                        let _ = write_driver_display_config(
+                            self.vr_driver_width,
+                            self.vr_driver_height,
+                            self.vr_driver_fps,
+                        );
                         info!(fps = self.vr_driver_fps, "VR frame rate updated");
                     }
                 }

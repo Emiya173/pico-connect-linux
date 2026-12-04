@@ -401,6 +401,8 @@ pub struct VrTrackingState {
     pub right_fov: FovSnapshot,
     pub ipd: f32,
     pub refresh_rate: f32,
+    pub render_eye_width: u32,
+    pub render_eye_height: u32,
     pub hmd_battery_percent: i32,
     pub clock_offset_us: i64,
     pub face: FaceTrackingSnapshot,
@@ -436,6 +438,8 @@ impl Default for VrTrackingState {
             },
             ipd: 0.064,
             refresh_rate: 90.0,
+            render_eye_width: 2160,
+            render_eye_height: 2160,
             hmd_battery_percent: 100,
             clock_offset_us: 0,
             face: FaceTrackingSnapshot::default(),
@@ -527,6 +531,12 @@ impl VrTrackingHub {
 
     pub fn set_refresh_rate(&self, fps: f32) {
         self.state.write().unwrap().refresh_rate = fps.clamp(60.0, 144.0);
+    }
+
+    pub fn set_render_resolution(&self, eye_width: u32, eye_height: u32) {
+        let mut st = self.state.write().unwrap();
+        st.render_eye_width = eye_width.clamp(320, 8192) & !1;
+        st.render_eye_height = eye_height.clamp(320, 8192) & !1;
     }
 
     pub fn set_osc_config(&self, enabled: bool, target: SocketAddr) {
