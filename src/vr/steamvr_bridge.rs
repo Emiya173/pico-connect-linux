@@ -98,7 +98,7 @@ impl From<&HandSnapshot> for BridgeHandData {
     fn from(h: &HandSnapshot) -> Self {
         let mut out = Self {
             active: u32::from(h.active),
-            aim_valid: u32::from(h.aim_valid),
+            aim_valid: u32::from(h.aim_valid) | (u32::from(h.menu_pressed) << 1),
             aim_pos: h.aim_pos,
             aim_rot: h.aim_rot,
             pinch_index: h.pinch_index,

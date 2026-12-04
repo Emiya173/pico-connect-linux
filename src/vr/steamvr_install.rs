@@ -376,13 +376,13 @@ const PICO_HAND_PROFILE_JSON: &str = r#"{
     "image": "{vrlink}/icons/handtracking_right.svg"
   },
   "input_source": {
+    "/input/trigger": { "type": "trigger", "value": true, "touch": true, "order": 0 },
     "/input/index_pinch": { "type": "trigger", "value": true, "click": true, "order": 1 },
     "/input/middle_pinch": { "type": "trigger", "value": true, "click": true, "order": 2 },
     "/input/ring_pinch": { "type": "trigger", "value": true, "click": true, "order": 3 },
     "/input/pinky_pinch": { "type": "trigger", "value": true, "click": true, "order": 4 },
     "/input/grip": { "type": "trigger", "value": true, "click": true, "order": 5 },
     "/input/index_point": { "type": "trigger", "touch": true, "order": 6 },
-    "/input/system": { "type": "button", "side": "left", "click": true, "order": 0 },
     "/input/skeleton/left": { "type": "skeleton", "side": "left", "skeleton": "/skeleton/hand/left" },
     "/input/skeleton/right": { "type": "skeleton", "side": "right", "skeleton": "/skeleton/hand/right" },
     "/pose/raw": { "type": "pose" },
@@ -394,6 +394,10 @@ const PICO_HAND_PROFILE_JSON: &str = r#"{
     {
       "app_key": "openvr.component.vrcompositor",
       "binding_url": "vrcompositor_bindings_pico_hand.json"
+    },
+    {
+      "app_key": "steam.app.450390",
+      "binding_url": "{vrlink}/input/steam_app_450390_bindings_svl_hand_interaction_augmented.json"
     }
   ]
 }
@@ -407,16 +411,16 @@ const PICO_HAND_VRCOMPOSITOR_BINDINGS_JSON: &str = r#"{
     "/actions/dualanalog": {
       "sources": [
         {
-          "inputs": { "click": { "output": "/actions/dualanalog/in/leftclick" } },
+          "inputs": { "click": { "output": "/actions/dualanalog/in/LeftClick" } },
           "mode": "button",
-          "parameters": { "click_activate_threshold": "0.65", "click_deactivate_threshold": "0.45" },
-          "path": "/user/hand/left/input/index_pinch"
+          "parameters": { "click_activate_threshold": "0.65", "click_deactivate_threshold": "0.50" },
+          "path": "/user/hand/left/input/trigger"
         },
         {
-          "inputs": { "click": { "output": "/actions/dualanalog/in/rightclick" } },
+          "inputs": { "click": { "output": "/actions/dualanalog/in/RightClick" } },
           "mode": "button",
-          "parameters": { "click_activate_threshold": "0.65", "click_deactivate_threshold": "0.45" },
-          "path": "/user/hand/right/input/index_pinch"
+          "parameters": { "click_activate_threshold": "0.65", "click_deactivate_threshold": "0.50" },
+          "path": "/user/hand/right/input/trigger"
         }
       ]
     },
@@ -427,39 +431,47 @@ const PICO_HAND_VRCOMPOSITOR_BINDINGS_JSON: &str = r#"{
       ],
       "sources": [
         {
-          "inputs": { "click": { "output": "/actions/lasermouse/in/leftclick" } },
+          "inputs": { "click": { "output": "/actions/lasermouse/in/LeftClick" } },
           "mode": "button",
-          "parameters": { "click_activate_threshold": "0.65", "click_deactivate_threshold": "0.45" },
-          "path": "/user/hand/left/input/index_pinch"
+          "parameters": { "click_activate_threshold": "0.65", "click_deactivate_threshold": "0.50" },
+          "path": "/user/hand/left/input/trigger"
         },
         {
           "inputs": { "click": { "output": "/actions/lasermouse/in/LockMousePosition" } },
           "mode": "button",
-          "parameters": { "click_activate_threshold": "0.25", "click_deactivate_threshold": "0.15", "haptic_amplitude": "0" },
-          "path": "/user/hand/left/input/index_pinch"
+          "parameters": { "click_activate_threshold": "0.15", "click_deactivate_threshold": "0.08", "haptic_amplitude": "0" },
+          "path": "/user/hand/left/input/trigger"
         },
         {
-          "inputs": { "click": { "output": "/actions/lasermouse/in/leftclick" } },
+          "inputs": { "click": { "output": "/actions/lasermouse/in/LeftClick" } },
           "mode": "button",
-          "parameters": { "click_activate_threshold": "0.65", "click_deactivate_threshold": "0.45" },
-          "path": "/user/hand/right/input/index_pinch"
+          "parameters": { "click_activate_threshold": "0.65", "click_deactivate_threshold": "0.50" },
+          "path": "/user/hand/right/input/trigger"
         },
         {
           "inputs": { "click": { "output": "/actions/lasermouse/in/LockMousePosition" } },
           "mode": "button",
-          "parameters": { "click_activate_threshold": "0.25", "click_deactivate_threshold": "0.15", "haptic_amplitude": "0" },
+          "parameters": { "click_activate_threshold": "0.15", "click_deactivate_threshold": "0.08", "haptic_amplitude": "0" },
+          "path": "/user/hand/right/input/trigger"
+        },
+        {
+          "inputs": { "click": { "output": "/actions/lasermouse/in/LeftClick" } },
+          "mode": "button",
+          "path": "/user/hand/left/input/index_pinch"
+        },
+        {
+          "inputs": { "click": { "output": "/actions/lasermouse/in/LeftClick" } },
+          "mode": "button",
           "path": "/user/hand/right/input/index_pinch"
         },
         {
-          "inputs": { "click": { "output": "/actions/lasermouse/in/rightclick" } },
+          "inputs": { "click": { "output": "/actions/lasermouse/in/RightClick" } },
           "mode": "button",
-          "parameters": { "click_activate_threshold": "0.70", "click_deactivate_threshold": "0.50" },
           "path": "/user/hand/left/input/pinky_pinch"
         },
         {
-          "inputs": { "click": { "output": "/actions/lasermouse/in/rightclick" } },
+          "inputs": { "click": { "output": "/actions/lasermouse/in/RightClick" } },
           "mode": "button",
-          "parameters": { "click_activate_threshold": "0.70", "click_deactivate_threshold": "0.50" },
           "path": "/user/hand/right/input/pinky_pinch"
         }
       ]
@@ -467,25 +479,16 @@ const PICO_HAND_VRCOMPOSITOR_BINDINGS_JSON: &str = r#"{
     "/actions/lasermouse_secondary": {
       "sources": [
         {
-          "inputs": { "click": { "output": "/actions/lasermouse_secondary/in/switchlaserhand" } },
+          "inputs": { "click": { "output": "/actions/lasermouse_secondary/in/SwitchLaserHand" } },
           "mode": "button",
-          "parameters": { "click_activate_threshold": "0.65", "click_deactivate_threshold": "0.45", "haptic_amplitude": "0" },
-          "path": "/user/hand/left/input/index_pinch"
+          "parameters": { "click_activate_threshold": "0.70", "click_deactivate_threshold": "0.55", "haptic_amplitude": "0" },
+          "path": "/user/hand/left/input/trigger"
         },
         {
-          "inputs": { "click": { "output": "/actions/lasermouse_secondary/in/switchlaserhand" } },
+          "inputs": { "click": { "output": "/actions/lasermouse_secondary/in/SwitchLaserHand" } },
           "mode": "button",
-          "parameters": { "click_activate_threshold": "0.65", "click_deactivate_threshold": "0.45", "haptic_amplitude": "0" },
-          "path": "/user/hand/right/input/index_pinch"
-        }
-      ]
-    },
-    "/actions/system": {
-      "sources": [
-        {
-          "inputs": { "click": { "output": "/actions/system/in/ToggleDashboard" } },
-          "mode": "button",
-          "path": "/user/hand/left/input/system"
+          "parameters": { "click_activate_threshold": "0.70", "click_deactivate_threshold": "0.55", "haptic_amplitude": "0" },
+          "path": "/user/hand/right/input/trigger"
         }
       ]
     }
@@ -504,61 +507,41 @@ const PICO_HAND_REMAPPING_JSON: &str = r#"{
   "to_controller_type": "pico_hand",
   "layouts": [
     {
-      "priority": 100,
-      "from_controller_type": "svl_hand_interaction_augmented",
-      "simulate_controller_type": false,
-      "simulate_render_model": false,
-      "simulate_HMD": false,
-      "autoremappings": [
-        { "from": "/user/hand/left/input/index_pinch", "to": "/user/hand/left/input/index_pinch" },
-        { "from": "/user/hand/right/input/index_pinch", "to": "/user/hand/right/input/index_pinch" },
-        { "from": "/user/hand/left/input/middle_pinch", "to": "/user/hand/left/input/middle_pinch" },
-        { "from": "/user/hand/right/input/middle_pinch", "to": "/user/hand/right/input/middle_pinch" },
-        { "from": "/user/hand/left/input/ring_pinch", "to": "/user/hand/left/input/ring_pinch" },
-        { "from": "/user/hand/right/input/ring_pinch", "to": "/user/hand/right/input/ring_pinch" },
-        { "from": "/user/hand/left/input/pinky_pinch", "to": "/user/hand/left/input/pinky_pinch" },
-        { "from": "/user/hand/right/input/pinky_pinch", "to": "/user/hand/right/input/pinky_pinch" },
-        { "from": "/user/hand/left/input/grip", "to": "/user/hand/left/input/grip" },
-        { "from": "/user/hand/right/input/grip", "to": "/user/hand/right/input/grip" },
-        { "from": "/user/hand/left/input/system", "to": "/user/hand/left/input/system", "mirror": false }
-      ]
-    },
-    {
       "priority": 95,
-      "from_controller_type": "hand_interaction_ext",
-      "simulate_controller_type": false,
-      "simulate_render_model": false,
-      "simulate_HMD": false,
-      "autoremappings": [
-        { "from": "/user/hand/right/input/pinch_ext", "to": "/user/hand/right/input/index_pinch" },
-        { "from": "/user/hand/right/input/aim_activate_ext", "to": "/user/hand/right/input/index_pinch" },
-        { "from": "/user/hand/right/input/grasp_ext", "to": "/user/hand/right/input/grip" }
-      ]
-    },
-    {
-      "priority": 90,
       "from_controller_type": "oculus_touch",
       "simulate_controller_type": true,
       "simulate_render_model": "full",
       "simulate_HMD": true,
       "autoremappings": [
-        { "from": "/user/hand/right/input/trigger", "to": "/user/hand/right/input/index_pinch" },
+        { "from": "/user/hand/right/input/trigger", "to": "/user/hand/right/input/trigger" },
         { "from": "/user/hand/right/input/grip", "to": "/user/hand/right/input/grip" },
         { "from": "/user/hand/right/input/b", "to": "/user/hand/right/input/pinky_pinch", "mirror": false },
         { "from": "/user/hand/left/input/y", "to": "/user/hand/left/input/pinky_pinch", "mirror": false }
       ]
     },
     {
-      "priority": 85,
+      "priority": 90,
       "from_controller_type": "knuckles",
       "simulate_controller_type": true,
       "simulate_render_model": "full",
       "simulate_HMD": true,
       "autoremappings": [
-        { "from": "/user/hand/right/input/trigger", "to": "/user/hand/right/input/index_pinch" },
+        { "from": "/user/hand/right/input/trigger", "to": "/user/hand/right/input/trigger" },
         { "from": "/user/hand/right/input/grip", "to": "/user/hand/right/input/grip" },
         { "from": "/user/hand/right/input/b", "to": "/user/hand/right/input/pinky_pinch", "mirror": false },
         { "from": "/user/hand/left/input/b", "to": "/user/hand/left/input/pinky_pinch", "mirror": false }
+      ]
+    },
+    {
+      "priority": 80,
+      "from_controller_type": "hand_interaction_ext",
+      "simulate_controller_type": false,
+      "simulate_render_model": "full",
+      "simulate_HMD": false,
+      "autoremappings": [
+        { "from": "/user/hand/right/input/pinch_ext", "to": "/user/hand/right/input/index_pinch" },
+        { "from": "/user/hand/right/input/aim_activate_ext", "to": "/user/hand/right/input/index_point" },
+        { "from": "/user/hand/right/input/grasp_ext", "to": "/user/hand/right/input/grip" }
       ]
     }
   ]

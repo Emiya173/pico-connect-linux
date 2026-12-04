@@ -419,6 +419,160 @@ inline void CloseWaitFds(int fds[2]) {
     }
 }
 
+// SteamVR per-texture Vulkan timeline semaphore reader (learned from Valve's driver_vrlink.so
+// & ALVR PR #3425 SteamVrSync.h). On NVIDIA Linux, OPAQUE_FD shared images carry no implicit
+// dma-buf fence, so waiting on SteamVR's per-texture timeline semaphore synchronizes our
+// Vulkan AADT read to the exact microsecond VRChat/vrcompositor finishes drawing each eye.
+class SteamVrSync {
+public:
+    static constexpr size_t kStateSize = 0x48;
+    static constexpr size_t kImageSemaphoreOffset = 0x40;
+
+    static uint32_t Crc32(const char* data, size_t len) {
+        uint32_t crc = 0xffffffffu;
+        for (size_t i = 0; i < len; ++i) {
+            crc ^= static_cast<uint8_t>(data[i]);
+            for (int b = 0; b < 8; ++b) {
+                crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+            }
+        }
+        return ~crc;
+    }
+
+    uint64_t SemaphoreOf(uint64_t texture_handle) {
+        if (texture_handle == 0) return 0;
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = sem_of_.find(texture_handle);
+        if (it != sem_of_.end()) return it->second;
+        const volatile uint8_t* st = StateLocked(texture_handle);
+        if (!st) return 0;
+        uint64_t sem = __atomic_load_n(
+            reinterpret_cast<const volatile uint64_t*>(st + kImageSemaphoreOffset), __ATOMIC_ACQUIRE);
+        if (sem != 0) {
+            sem_of_[texture_handle] = sem;
+        }
+        return sem;
+    }
+
+    bool Value(uint64_t sem_handle, uint64_t* out_val) {
+        if (sem_handle == 0 || !out_val) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        const volatile uint8_t* st = StateLocked(sem_handle);
+        if (!st) return false;
+        *out_val = __atomic_load_n(reinterpret_cast<const volatile uint64_t*>(st), __ATOMIC_ACQUIRE);
+        return true;
+    }
+
+    int DupFd(uint64_t sem_handle) {
+        if (sem_handle == 0) return -1;
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = fds_.find(sem_handle);
+        if (it == fds_.end()) {
+            auto* ipc = vr::VRIPCResourceManager();
+            if (!ipc) return -1;
+            uint64_t ipc_handle = 0;
+            int fd = -1;
+            if (!ipc->RefResource(sem_handle, &ipc_handle)) {
+                return -1;
+            }
+            if (!ipc->ReceiveSharedFd(ipc_handle, &fd) || fd < 0) {
+                if (fd >= 0) ::close(fd);
+                ipc->UnrefResource(sem_handle);
+                return -1;
+            }
+            it = fds_.emplace(sem_handle, fd).first;
+        }
+        return (it->second >= 0) ? ::dup(it->second) : -1;
+    }
+
+    uint64_t ForgetTexture(uint64_t tex_handle) {
+        std::lock_guard<std::mutex> lk(mu_);
+        uint64_t sem_out = 0;
+        auto sit = sem_of_.find(tex_handle);
+        if (sit != sem_of_.end()) {
+            sem_out = sit->second;
+            UnmapLocked(sem_out);
+            auto fit = fds_.find(sem_out);
+            if (fit != fds_.end()) {
+                if (fit->second >= 0) {
+                    ::close(fit->second);
+                    if (auto* ipc = vr::VRIPCResourceManager()) {
+                        ipc->UnrefResource(sem_out);
+                    }
+                }
+                fds_.erase(fit);
+            }
+            sem_of_.erase(sit);
+        }
+        UnmapLocked(tex_handle);
+        return sem_out;
+    }
+
+    void ForgetAll() {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto* ipc = vr::VRIPCResourceManager();
+        for (auto& [sem, fd] : fds_) {
+            if (fd >= 0) {
+                ::close(fd);
+                if (ipc) ipc->UnrefResource(sem);
+            }
+        }
+        fds_.clear();
+        for (auto& [h, ptr] : states_) {
+            if (ptr) ::munmap(const_cast<void*>(static_cast<const volatile void*>(ptr)), kStateSize);
+        }
+        states_.clear();
+        sem_of_.clear();
+    }
+
+private:
+    std::mutex mu_;
+    std::unordered_map<uint64_t, const volatile uint8_t*> states_;
+    std::unordered_map<uint64_t, uint64_t> sem_of_;
+    std::unordered_map<uint64_t, int> fds_;
+
+    void UnmapLocked(uint64_t handle) {
+        auto it = states_.find(handle);
+        if (it != states_.end()) {
+            if (it->second) ::munmap(const_cast<void*>(static_cast<const volatile void*>(it->second)), kStateSize);
+            states_.erase(it);
+        }
+    }
+
+    const volatile uint8_t* StateLocked(uint64_t handle) {
+        auto it = states_.find(handle);
+        if (it != states_.end()) return it->second;
+        char name[96];
+        std::snprintf(name, sizeof(name), "VR_CompositorResourceState_%llx_0_%u",
+                      static_cast<unsigned long long>(handle), static_cast<unsigned>(::getpid()));
+        char path[96];
+        std::snprintf(path, sizeof(path), "/dev/shm/u%u-Shm_%x",
+                      static_cast<unsigned>(::getuid()), Crc32(name, std::strlen(name)));
+        int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return nullptr;
+        void* map = ::mmap(nullptr, kStateSize, PROT_READ, MAP_SHARED, fd, 0);
+        ::close(fd);
+        if (map == MAP_FAILED) return nullptr;
+        auto* ptr = static_cast<const volatile uint8_t*>(map);
+        states_[handle] = ptr;
+        return ptr;
+    }
+};
+
+inline bool IsPidVrCompositor(uint32_t pid) {
+    char path[48];
+    std::snprintf(path, sizeof(path), "/proc/%u/comm", pid);
+    FILE* f = std::fopen(path, "r");
+    if (!f) return false;
+    char buf[32]{};
+    bool is_comp = false;
+    if (std::fgets(buf, sizeof(buf), f)) {
+        is_comp = (std::strncmp(buf, "vrcompositor", 12) == 0);
+    }
+    std::fclose(f);
+    return is_comp;
+}
+
 // Convert quaternion [x, y, z, w] to row-major 3x3 rotation matrix matching OpenVR HmdMatrix34_t.
 inline void QuatXyzwToMat33(const float q[4], float m[3][3]) {
     float x = q[0], y = q[1], z = q[2], w = q[3];
@@ -456,6 +610,7 @@ public:
         uint32_t height = 0;
         VkFormat format = VK_FORMAT_R8G8B8A8_SRGB;
         uint32_t pid = 0;
+        bool compositor_owned = false;
     };
 
     struct SwapSet {
@@ -472,6 +627,7 @@ public:
         float pose_rot[4] = {0.0f, 0.0f, 0.0f, 1.0f};
         float pose_pos[3] = {0.0f, 1.6f, 0.0f};
         int64_t pose_ts_ns = 0;
+        bool pose_matched_history = false;
     };
 
     bool Init() {
@@ -579,6 +735,7 @@ public:
         }
 
         VkFormat vk_fmt = ResolveVkFormat(pDesc->nFormat);
+        const bool is_comp_owned = IsPidVrCompositor(unPid);
         SwapSet set{};
         set.pid = unPid;
         set.next_index = 0;
@@ -622,6 +779,7 @@ public:
                 break;
             }
             tex.sync_fd = sync_fd;
+            tex.compositor_owned = is_comp_owned;
             // Keep the creation/process reference alive until DestroySwapTextureSet();
             // RefResource() is per-process, so unreffing here destroys the handle before vrcompositor can ref it.
             textures_[h] = tex;
@@ -642,8 +800,9 @@ public:
         if (auto* log = vr::VRDriverLog()) {
             char msg[256];
             std::snprintf(msg, sizeof(msg),
-                          "[pico_linux] CreateSwapTextureSet: pid=%u %ux%u fmt=%u (vk=%d) h0=0x%llx\n",
-                          unPid, pDesc->nWidth, pDesc->nHeight, pDesc->nFormat,
+                          "[pico_linux] CreateSwapTextureSet: pid=%u(%s) %ux%u fmt=%u (vk=%d) h0=0x%llx\n",
+                          unPid, is_comp_owned ? "compositor" : "app",
+                          pDesc->nWidth, pDesc->nHeight, pDesc->nFormat,
                           static_cast<int>(vk_fmt),
                           static_cast<unsigned long long>(set.handles[0]));
             log->Log(msg);
@@ -771,6 +930,7 @@ public:
         if (matched_history && best_err < 0.05f) {
             for (int i = 0; i < 4; ++i) layer.pose_rot[i] = matched_rot[i];
             for (int i = 0; i < 3; ++i) layer.pose_pos[i] = matched_pos[i];
+            layer.pose_matched_history = true;
         } else if (has_mat_pose) {
             for (int i = 0; i < 4; ++i) layer.pose_rot[i] = mat_rot[i];
             for (int i = 0; i < 3; ++i) layer.pose_pos[i] = mat_pos[i];
@@ -798,6 +958,11 @@ public:
     }
 
     void Present() {
+        {
+            std::lock_guard<std::mutex> rlk(read_mu_);
+            queued_this_present_ = false;
+            hold_until_read_ = false;
+        }
         EncodeJob job{};
         bool enqueue_job = false;
         bool run_dp = false;
@@ -854,6 +1019,7 @@ public:
                 // return in < 5 us so vrcompositor never hits WaitForAcquire timeouts or crashes on exit!
                 return;
             } else {
+                job.frame = ++present_frame_;
                 job.left_handle = active->left;
                 job.right_handle = active->right;
                 job.left_bounds = active->left_bounds;
@@ -861,6 +1027,8 @@ public:
                 for (int i = 0; i < 4; ++i) job.pose_rot[i] = active->pose_rot[i];
                 for (int i = 0; i < 3; ++i) job.pose_pos[i] = active->pose_pos[i];
                 job.pose_ts_ns = active->pose_ts_ns;
+                job.pose_matched_history = active->pose_matched_history;
+                job.compositor_owned = tl->compositor_owned || tr->compositor_owned;
                 job.enc_codec = cur_enc_codec;
                 job.enc_bitrate_kbps = cur_enc_bitrate_kbps;
                 job.enc_fps = cur_enc_fps;
@@ -870,18 +1038,50 @@ public:
                 job.generation = swap_generation_;
                 job.enqueue_tp = std::chrono::steady_clock::now();
 
-                job.wait_fds[0] = ExportReadSyncFile(tl->sync_fd);
-                job.wait_fds[1] = ExportReadSyncFile(tr->sync_fd);
-                if (job.wait_fds[0] < 0 || job.wait_fds[1] < 0) {
-                    CloseWaitFds(job.wait_fds);
+                // Read SteamVR's per-texture Vulkan timeline semaphore target values NOW (at Present)
+                // while the write submitted for this frame is the latest value in shm!
+                if (has_timeline_sem_) {
+                    const uint64_t handles[2] = {active->left, active->right};
+                    for (int e = 0; e < 2; ++e) {
+                        uint64_t sem_h = steamvr_sync_.SemaphoreOf(handles[e]);
+                        uint64_t val = 0;
+                        if (sem_h != 0 && steamvr_sync_.Value(sem_h, &val)) {
+                            // Deduplicate if both eyes share the same semaphore
+                            bool merged = false;
+                            for (uint32_t k = 0; k < job.tl_wait_count; ++k) {
+                                if (job.tl_sems[k] == sem_h) {
+                                    job.tl_vals[k] = std::max(job.tl_vals[k], val);
+                                    merged = true;
+                                    break;
+                                }
+                            }
+                            if (!merged && job.tl_wait_count < 2) {
+                                job.tl_sems[job.tl_wait_count] = sem_h;
+                                job.tl_vals[job.tl_wait_count] = val;
+                                ++job.tl_wait_count;
+                            }
+                        }
+                    }
+                }
+
+                // Only attempt dma-buf sync_file export if SteamVR timeline semaphores are absent
+                // AND the kernel driver supports it (prevents NVRM unknown ioctl 0x2 dmesg spam!).
+                if (job.tl_wait_count == 0 && dma_buf_sync_supported_) {
+                    job.wait_fds[0] = ExportReadSyncFile(tl->sync_fd);
+                    job.wait_fds[1] = ExportReadSyncFile(tr->sync_fd);
+                    if (job.wait_fds[0] < 0 || job.wait_fds[1] < 0) {
+                        CloseWaitFds(job.wait_fds);
+                        dma_buf_sync_supported_ = false;
+                    }
                 }
                 if (!logged_sync_fd_mode_) {
                     logged_sync_fd_mode_ = true;
                     if (auto* log = vr::VRDriverLog()) {
-                        char msg[192];
+                        char msg[224];
                         std::snprintf(
                             msg, sizeof(msg),
-                            "[pico_linux] Present sync mode: dma_buf_sync_file=%d guard_sleep_ms=%d\n",
+                            "[pico_linux] Present sync mode: timeline_sem=%u (vk_tl=%d) dma_buf_sync_file=%d guard_sleep_ms=%d\n",
+                            job.tl_wait_count, has_timeline_sem_ ? 1 : 0,
                             (job.wait_fds[0] >= 0 && job.wait_fds[1] >= 0) ? 1 : 0, kGuardSleepMs);
                         log->Log(msg);
                     }
@@ -924,24 +1124,63 @@ public:
         }
 
         if (enqueue_job) {
-            std::lock_guard<std::mutex> jlk(job_mu_);
-            if (worker_stop_) {
-                CloseWaitFds(job.wait_fds);
-                return;
+            uint64_t replaced_frame = 0;
+            {
+                std::lock_guard<std::mutex> jlk(job_mu_);
+                if (worker_stop_) {
+                    CloseWaitFds(job.wait_fds);
+                    return;
+                }
+                if (job_pending_) {
+                    CloseWaitFds(pending_job_.wait_fds);
+                    replaced_frame = pending_job_.frame;
+                }
+                pending_job_ = job;
+                job_pending_ = true;
             }
-            if (job_pending_) {
-                CloseWaitFds(pending_job_.wait_fds);
+            if (replaced_frame != 0) {
+                MarkRead(replaced_frame);
             }
-            pending_job_ = job;
-            job_pending_ = true;
+            {
+                std::lock_guard<std::mutex> rlk(read_mu_);
+                last_queued_frame_ = job.frame;
+                hold_until_read_ = job.compositor_owned;
+                queued_this_present_ = true;
+            }
             job_cv_.notify_one();
         }
     }
 
     void PostPresent(uint32_t throttle_frames) {
-        // ALVR PaceAfterPresent: hold the compositor thread until the tick after the one just
-        // declared by VsyncAnnouncer (+ any extra frames SteamVR requested via Throttling_t).
+        // ALVR PR #3425 Commit 5:
+        // - While idle (`!queued`) or when SteamVR asks to throttle (`throttle_frames > 0`),
+        //   keep upstream vsync-grid pacing so idle compositor doesn't spin or hit Xid 32.
+        // - For `vrcompositor`'s own textures (`hold_until_read == true`, e.g. empty room / Home /
+        //   Dashboard), hold PostPresent ONLY until EncodeWorker finishes the GPU read (~0.7-1.5ms,
+        //   capped at 1 frame interval) so vrcompositor's right-eye write doesn't overlap our read.
+        // - For scene application textures (e.g. VRChat!), return IMMEDIATELY (0 ms hold!) so
+        //   holding SteamVR's submit thread never stalls the app or drops FPS!
         const auto interval = GetVsyncInterval();
+        bool queued = false;
+        bool hold_read = false;
+        uint64_t wait_frame = 0;
+        {
+            std::lock_guard<std::mutex> rlk(read_mu_);
+            queued = queued_this_present_;
+            hold_read = hold_until_read_;
+            wait_frame = last_queued_frame_;
+        }
+
+        if (queued && throttle_frames == 0) {
+            if (hold_read && wait_frame != 0) {
+                std::unique_lock<std::mutex> rlk(read_mu_);
+                read_cv_.wait_for(rlk, interval, [this, wait_frame] {
+                    return last_read_frame_ >= wait_frame || worker_stop_;
+                });
+            }
+            return;
+        }
+
         std::chrono::steady_clock::time_point target{};
         bool has_tick = false;
         {
@@ -976,6 +1215,7 @@ private:
     static constexpr auto kVsyncRunningStart = std::chrono::microseconds(2000);
 
     struct EncodeJob {
+        uint64_t frame = 0;
         vr::SharedTextureHandle_t left_handle = 0;
         vr::SharedTextureHandle_t right_handle = 0;
         vr::VRTextureBounds_t left_bounds{0.0f, 0.0f, 1.0f, 1.0f};
@@ -983,6 +1223,8 @@ private:
         float pose_rot[4] = {0.0f, 0.0f, 0.0f, 1.0f};
         float pose_pos[3] = {0.0f, 1.6f, 0.0f};
         int64_t pose_ts_ns = 0;
+        bool pose_matched_history = false;
+        bool compositor_owned = false;
         uint32_t enc_codec = 0;
         uint32_t enc_bitrate_kbps = 75000;
         uint32_t enc_fps = 90;
@@ -990,9 +1232,94 @@ private:
         pico_dp::DpEyeMetadata meta_l{};
         pico_dp::DpEyeMetadata meta_r{};
         uint64_t generation = 0;
+        uint32_t tl_wait_count = 0;
+        uint64_t tl_sems[2] = {0, 0};
+        uint64_t tl_vals[2] = {0, 0};
         int wait_fds[2] = {-1, -1};
         std::chrono::steady_clock::time_point enqueue_tp{};
     };
+
+    enum class TimelineWaitResult {
+        Reached,
+        TimedOut,
+        NotImportable,
+    };
+
+    void MarkRead(uint64_t frame) {
+        if (frame == 0) return;
+        {
+            std::lock_guard<std::mutex> rlk(read_mu_);
+            if (frame > last_read_frame_) {
+                last_read_frame_ = frame;
+            }
+        }
+        read_cv_.notify_all();
+    }
+
+    TimelineWaitResult WaitTimelineLocked(uint64_t sem_handle, uint64_t target_value, uint64_t timeout_ns) {
+        if (!has_timeline_sem_ || !device_ || !pfn_create_sem_ || !pfn_import_sem_fd_ || !pfn_wait_sems_) {
+            return TimelineWaitResult::NotImportable;
+        }
+        auto it = timeline_sems_.find(sem_handle);
+        if (it == timeline_sems_.end()) {
+            int fd = steamvr_sync_.DupFd(sem_handle);
+            if (fd < 0) return TimelineWaitResult::NotImportable;
+            VkSemaphoreTypeCreateInfo stci{};
+            stci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+            stci.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+            stci.initialValue = 0;
+            VkSemaphoreCreateInfo sci{};
+            sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+            sci.pNext = &stci;
+            VkSemaphore sem = VK_NULL_HANDLE;
+            if (pfn_create_sem_(device_, &sci, nullptr, &sem) != VK_SUCCESS || sem == VK_NULL_HANDLE) {
+                ::close(fd);
+                return TimelineWaitResult::NotImportable;
+            }
+            VkImportSemaphoreFdInfoKHR isi{};
+            isi.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR;
+            isi.semaphore = sem;
+            isi.flags = 0;
+            isi.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+            isi.fd = fd;
+            if (pfn_import_sem_fd_(device_, &isi) != VK_SUCCESS) {
+                ::close(fd);
+                if (pfn_destroy_sem_) pfn_destroy_sem_(device_, sem, nullptr);
+                return TimelineWaitResult::NotImportable;
+            }
+            // Vulkan now owns `fd` on successful import.
+            it = timeline_sems_.emplace(sem_handle, sem).first;
+        }
+        VkSemaphoreWaitInfo wi{};
+        wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+        wi.flags = 0;
+        wi.semaphoreCount = 1;
+        wi.pSemaphores = &it->second;
+        wi.pValues = &target_value;
+        VkResult r = pfn_wait_sems_(device_, &wi, timeout_ns);
+        return (r == VK_SUCCESS) ? TimelineWaitResult::Reached : TimelineWaitResult::TimedOut;
+    }
+
+    void DestroyTimelineSemLocked(uint64_t sem_handle) {
+        if (sem_handle == 0) return;
+        auto it = timeline_sems_.find(sem_handle);
+        if (it != timeline_sems_.end()) {
+            if (device_ && it->second && pfn_destroy_sem_) {
+                pfn_destroy_sem_(device_, it->second, nullptr);
+            }
+            timeline_sems_.erase(it);
+        }
+    }
+
+    void DestroyAllTimelineSemsLocked() {
+        if (device_ && pfn_destroy_sem_) {
+            for (auto& [h, sem] : timeline_sems_) {
+                if (sem) pfn_destroy_sem_(device_, sem, nullptr);
+            }
+        }
+        timeline_sems_.clear();
+        steamvr_sync_.ForgetAll();
+    }
 
     std::chrono::nanoseconds GetVsyncInterval() const {
         int64_t ns = vsync_interval_ns_.load(std::memory_order_relaxed);
@@ -1023,14 +1350,18 @@ private:
         if (vsync_thread_.joinable()) {
             vsync_thread_.join();
         }
+        uint64_t dropped = 0;
         {
             std::lock_guard<std::mutex> jlk(job_mu_);
             worker_stop_ = true;
             if (job_pending_) {
                 CloseWaitFds(pending_job_.wait_fds);
+                dropped = pending_job_.frame;
                 job_pending_ = false;
             }
         }
+        if (dropped != 0) MarkRead(dropped);
+        read_cv_.notify_all();
         job_cv_.notify_all();
         if (encode_thread_.joinable()) {
             encode_thread_.join();
@@ -1038,11 +1369,16 @@ private:
     }
 
     void DrainPendingJob() {
-        std::lock_guard<std::mutex> jlk(job_mu_);
-        if (job_pending_) {
-            CloseWaitFds(pending_job_.wait_fds);
-            job_pending_ = false;
+        uint64_t dropped = 0;
+        {
+            std::lock_guard<std::mutex> jlk(job_mu_);
+            if (job_pending_) {
+                CloseWaitFds(pending_job_.wait_fds);
+                dropped = pending_job_.frame;
+                job_pending_ = false;
+            }
         }
+        if (dropped != 0) MarkRead(dropped);
     }
 
     void VsyncAnnouncerLoop() {
@@ -1091,6 +1427,17 @@ private:
     }
 
     void EncodeWorkerLoop() {
+        auto stat_window_start = std::chrono::steady_clock::now();
+        uint32_t stat_enc = 0;
+        uint32_t stat_skip_age = 0;
+        uint32_t stat_skip_tl = 0;
+        uint32_t stat_hist_hit = 0;
+        uint32_t stat_comp = 0;
+        uint32_t stat_tl_used = 0;
+        int64_t stat_tl_wait_us_sum = 0;
+        int64_t stat_aadt_us_sum = 0;
+        int64_t stat_nvenc_us_sum = 0;
+
         while (true) {
             EncodeJob job{};
             {
@@ -1108,83 +1455,181 @@ private:
                 std::chrono::duration<double, std::nano>(interval.count() * kJobAgeLimitFrames));
             if (std::chrono::steady_clock::now() - job.enqueue_tp > age_limit) {
                 CloseWaitFds(job.wait_fds);
+                MarkRead(job.frame);
+                ++stat_skip_age;
                 continue;
             }
 
-            // Bounded poll on writer dma-buf sync_file fences (if supported by GPU driver).
-            if (job.wait_fds[0] >= 0 || job.wait_fds[1] >= 0) {
-                bool drop_fds = gpu_wait_poll_disarmed_;
-                if (!drop_fds) {
-                    struct pollfd pfds[2]{};
-                    nfds_t count = 0;
-                    for (int e = 0; e < 2; ++e) {
-                        if (job.wait_fds[e] >= 0) {
-                            pfds[count].fd = job.wait_fds[e];
-                            pfds[count].events = POLLIN;
-                            ++count;
-                        }
-                    }
-                    const auto deadline = std::chrono::steady_clock::now() + interval * kGpuWaitPollCapFrames;
-                    bool all_signaled = false;
-                    while (!all_signaled) {
-                        const int rem_ms = static_cast<int>(
-                            std::chrono::duration_cast<std::chrono::milliseconds>(
-                                deadline - std::chrono::steady_clock::now()).count());
-                        if (rem_ms < 0) break;
-                        if (::poll(pfds, count, rem_ms) <= 0) break;
-                        all_signaled = true;
-                        for (nfds_t i = 0; i < count; ++i) {
-                            if ((pfds[i].revents & POLLIN) == 0) {
-                                all_signaled = false;
-                            }
-                        }
-                    }
-                    if (all_signaled) {
-                        gpu_wait_consec_timeouts_ = 0;
-                    } else if (++gpu_wait_consec_timeouts_ >= kGpuWaitDisarmThreshold) {
-                        gpu_wait_poll_disarmed_ = true;
-                        if (auto* log = vr::VRDriverLog()) {
-                            log->Log("[pico_linux] EncodeWorker: writer fence poll timed out 30x; disarming\n");
-                        }
-                    }
-                }
-                CloseWaitFds(job.wait_fds);
-            }
-
-            // Guard sleep on the worker thread (off vrcompositor's thread!): SteamVR Linux
-            // vrcompositor's own scene writes carry detached placeholder fences (and NVIDIA
-            // OPAQUE_FD has no dma-buf sync_file), so a brief guard sleep guarantees the GPU
-            // render into the eye textures has 100% completed before our Vulkan AADT shader reads!
-            if (kGuardSleepMs > 0) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(kGuardSleepMs));
-            }
-            if (worker_stop_) break;
-
-            // Hold ONLY `enc_mu_` during Vulkan AADT + NVENC + socket send so SubmitLayer(),
-            // GetNextSwapTextureSetIndex(), and Present() on vrcompositor's thread NEVER block!
+            // Hold ONLY `enc_mu_` during timeline wait + Vulkan AADT + NVENC + socket send so
+            // SubmitLayer(), GetNextSwapTextureSetIndex(), and Present() NEVER block!
             std::lock_guard<std::mutex> elk(enc_mu_);
             if (dp_out_.IsActive()) {
                 dp_out_.Shutdown();
             }
-            ProcessEncodeJobLocked(job);
+
+            bool generation_ok = false;
+            {
+                std::lock_guard<std::mutex> plk(present_mu_);
+                generation_ok = ready_ && (job.generation == swap_generation_);
+            }
+            if (!generation_ok) {
+                CloseWaitFds(job.wait_fds);
+                MarkRead(job.frame);
+                continue;
+            }
+
+            int64_t tl_wait_us = 0;
+            bool used_timeline = false;
+            if (job.tl_wait_count > 0 && has_timeline_sem_) {
+                // Exact SteamVR per-texture Vulkan timeline semaphore wait (ALVR PR #3425):
+                // shared budget across both eyes (4 frame intervals ~44ms), zero blind guard sleep!
+                const auto t_tl0 = std::chrono::steady_clock::now();
+                const auto deadline = t_tl0 + interval * 4;
+                bool confirmed = true;
+                for (uint32_t k = 0; k < job.tl_wait_count; ++k) {
+                    const auto rem_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        deadline - std::chrono::steady_clock::now()).count();
+                    const uint64_t timeout_ns = (rem_ns > 0) ? static_cast<uint64_t>(rem_ns) : 0ULL;
+                    auto res = WaitTimelineLocked(job.tl_sems[k], job.tl_vals[k], timeout_ns);
+                    if (res != TimelineWaitResult::Reached) {
+                        confirmed = false;
+                        if (tl_fail_log_count_ < 8) {
+                            ++tl_fail_log_count_;
+                            if (auto* log = vr::VRDriverLog()) {
+                                char msg[192];
+                                std::snprintf(
+                                    msg, sizeof(msg),
+                                    "[pico_linux] Timeline wait failed (#%u): sem=0x%llx val=%llu res=%d\n",
+                                    tl_fail_log_count_,
+                                    static_cast<unsigned long long>(job.tl_sems[k]),
+                                    static_cast<unsigned long long>(job.tl_vals[k]),
+                                    static_cast<int>(res));
+                                log->Log(msg);
+                            }
+                        }
+                        break;
+                    }
+                }
+                tl_wait_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - t_tl0).count();
+                CloseWaitFds(job.wait_fds);
+                if (!confirmed) {
+                    MarkRead(job.frame);
+                    ++stat_skip_tl;
+                    continue;
+                }
+                used_timeline = true;
+            } else {
+                // Fallback path when SteamVR timeline semaphore is unavailable (e.g. non-NVIDIA/old SteamVR)
+                if (job.wait_fds[0] >= 0 || job.wait_fds[1] >= 0) {
+                    bool drop_fds = gpu_wait_poll_disarmed_;
+                    if (!drop_fds) {
+                        struct pollfd pfds[2]{};
+                        nfds_t count = 0;
+                        for (int e = 0; e < 2; ++e) {
+                            if (job.wait_fds[e] >= 0) {
+                                pfds[count].fd = job.wait_fds[e];
+                                pfds[count].events = POLLIN;
+                                ++count;
+                            }
+                        }
+                        const auto deadline = std::chrono::steady_clock::now() + interval * kGpuWaitPollCapFrames;
+                        bool all_signaled = false;
+                        while (!all_signaled) {
+                            const int rem_ms = static_cast<int>(
+                                std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    deadline - std::chrono::steady_clock::now()).count());
+                            if (rem_ms < 0) break;
+                            if (::poll(pfds, count, rem_ms) <= 0) break;
+                            all_signaled = true;
+                            for (nfds_t i = 0; i < count; ++i) {
+                                if ((pfds[i].revents & POLLIN) == 0) {
+                                    all_signaled = false;
+                                }
+                            }
+                        }
+                        if (all_signaled) {
+                            gpu_wait_consec_timeouts_ = 0;
+                        } else if (++gpu_wait_consec_timeouts_ >= kGpuWaitDisarmThreshold) {
+                            gpu_wait_poll_disarmed_ = true;
+                            if (auto* log = vr::VRDriverLog()) {
+                                log->Log("[pico_linux] EncodeWorker: writer fence poll timed out 30x; disarming\n");
+                            }
+                        }
+                    }
+                    CloseWaitFds(job.wait_fds);
+                }
+                if (kGuardSleepMs > 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(kGuardSleepMs));
+                }
+                if (worker_stop_) {
+                    MarkRead(job.frame);
+                    break;
+                }
+            }
+
+            int64_t aadt_us = 0;
+            int64_t nvenc_us = 0;
+            if (ProcessEncodeJobLocked(job, &aadt_us, &nvenc_us)) {
+                ++stat_enc;
+                if (used_timeline) {
+                    ++stat_tl_used;
+                    stat_tl_wait_us_sum += tl_wait_us;
+                }
+                if (job.pose_matched_history) ++stat_hist_hit;
+                if (job.compositor_owned) ++stat_comp;
+                stat_aadt_us_sum += aadt_us;
+                stat_nvenc_us_sum += nvenc_us;
+            }
+            // Safety net: ensure PostPresent is always released even if ProcessEncodeJobLocked exited early.
+            MarkRead(job.frame);
+
+            const auto now_tp = std::chrono::steady_clock::now();
+            if (now_tp - stat_window_start >= std::chrono::seconds(5)) {
+                if (stat_enc > 0 || stat_skip_age > 0 || stat_skip_tl > 0) {
+                    if (auto* log = vr::VRDriverLog()) {
+                        const int64_t avg_tl = stat_tl_used ? (stat_tl_wait_us_sum / stat_tl_used) : 0;
+                        const int64_t avg_aadt = stat_enc ? (stat_aadt_us_sum / stat_enc) : 0;
+                        const int64_t avg_nvenc = stat_enc ? (stat_nvenc_us_sum / stat_enc) : 0;
+                        char msg[256];
+                        std::snprintf(
+                            msg, sizeof(msg),
+                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus hist=%u/%u comp=%u\n",
+                            stat_enc, stat_skip_age, stat_skip_tl, stat_tl_used,
+                            static_cast<long long>(avg_tl), static_cast<long long>(avg_aadt),
+                            static_cast<long long>(avg_nvenc), stat_hist_hit, stat_enc, stat_comp);
+                        log->Log(msg);
+                    }
+                }
+                stat_window_start = now_tp;
+                stat_enc = 0;
+                stat_skip_age = 0;
+                stat_skip_tl = 0;
+                stat_hist_hit = 0;
+                stat_comp = 0;
+                stat_tl_used = 0;
+                stat_tl_wait_us_sum = 0;
+                stat_aadt_us_sum = 0;
+                stat_nvenc_us_sum = 0;
+            }
         }
     }
 
-    void ProcessEncodeJobLocked(const EncodeJob& job) {
+    bool ProcessEncodeJobLocked(const EncodeJob& job, int64_t* out_aadt_us, int64_t* out_nvenc_us) {
         ImportedTex tl_copy{};
         ImportedTex tr_copy{};
         {
             std::lock_guard<std::mutex> plk(present_mu_);
-            if (!ready_ || job.generation != swap_generation_) return;
+            if (!ready_ || job.generation != swap_generation_) return false;
             auto it_l = textures_.find(job.left_handle);
             auto it_r = textures_.find(job.right_handle);
-            if (it_l == textures_.end() || it_r == textures_.end()) return;
+            if (it_l == textures_.end() || it_r == textures_.end()) return false;
             tl_copy = it_l->second;
             tr_copy = it_r->second;
         }
         if (fence_in_flight_) {
             if (pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
-                return;
+                return false;
             }
             fence_in_flight_ = false;
         }
@@ -1210,7 +1655,7 @@ private:
         uint32_t r_h = span_dim(tr->height, active->right_bounds.vMin, active->right_bounds.vMax);
         uint32_t src_eye_w = std::min(l_w, r_w);
         uint32_t src_eye_h = std::min(l_h, r_h);
-        if (src_eye_w < 4 || src_eye_h < 4) return;
+        if (src_eye_w < 4 || src_eye_h < 4) return false;
 
         // Streaming mode: HMD `AADTModuleGLES` (`PipeConfig[0] = 4`) ALWAYS runs ET-AADT +
         // `CalculateExpansionUV` expansion on incoming video frames. Pre-compressing each eye on
@@ -1239,7 +1684,7 @@ private:
         }
         uint32_t total_w = eye_w * 2u;
         uint32_t stride = total_w * 4u;
-        if (eye_w < 4 || eye_h < 4 || bytes > kShmSlotCapacity) return;
+        if (eye_w < 4 || eye_h < 4 || bytes > kShmSlotCapacity) return false;
 
         // Lock ET-AADT warp center to exact (0.5, 0.5), where near_gaze_border=0.3125 (k=12)
         // and far_gaze_border=0.6875 (k=20) align identically with HMD `MeshUtils` 32x32 vertices
@@ -1255,7 +1700,7 @@ private:
         const uint32_t res_w = try_nvenc ? eye_w : total_w;
         const uint32_t res_h = try_nvenc ? (eye_h * 2u) : eye_h;
 
-        if (!try_nvenc && !shm_ptr_) return;
+        if (!try_nvenc && !shm_ptr_) return false;
 
         // Determine if we run GPU AADT shader pass, fallback blit, or direct 4-BPP copy
         auto is_identity_bounds = [](const vr::VRTextureBounds_t& b) {
@@ -1285,10 +1730,10 @@ private:
         const bool use_blit = need_blit && has_graphics_queue_ && pfn_cmd_blit_img_ &&
                               EnsureResolveImageLocked(total_w, eye_h);
         if (!use_aadt && !use_blit && (resized || !Is4BppFormat(tl->format) || !Is4BppFormat(tr->format))) {
-            return;
+            return false;
         }
         if (!use_aadt && !use_blit && (eye_w > tl->width || eye_h > tl->height || eye_w > tr->width || eye_h > tr->height)) {
-            return;
+            return false;
         }
 
         if (!logged_first_present_) {
@@ -1306,7 +1751,7 @@ private:
                 log->Log(msg);
             }
         }
-        if (!use_nvenc && !EnsureStagingLocked(bytes)) return;
+        if (!use_nvenc && !EnsureStagingLocked(bytes)) return false;
 
         if (use_aadt) {
             VkDescriptorImageInfo dii[2]{};
@@ -1544,18 +1989,21 @@ private:
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cmd_buf_;
         auto t_submit = std::chrono::steady_clock::now();
-        if (pfn_queue_submit_(queue_, 1, &si, fence_) != VK_SUCCESS) return;
+        if (pfn_queue_submit_(queue_, 1, &si, fence_) != VK_SUCCESS) return false;
         fence_in_flight_ = true;
 
         if (pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, 200'000'000ULL) != VK_SUCCESS) {
             // Keep fence_in_flight_ = true so next Present waits UINT64_MAX before resetting!
-            return;
+            return false;
         }
         fence_in_flight_ = false;
+        // GPU has finished reading SteamVR's eye textures into `nvenc_export_buf_` / `staging_buf_`!
+        // Release any held PostPresent BEFORE NVENC encoding begins (ALVR PR #3425 afterRead).
+        MarkRead(job.frame);
         auto t_fenced = std::chrono::steady_clock::now();
 
         if (use_nvenc) {
-            if (!EnsureEncodedSockLocked()) return;
+            if (!EnsureEncodedSockLocked()) return false;
             const int64_t cap_ns = NowNs();
             const int64_t vk_aadt_us =
                 std::chrono::duration_cast<std::chrono::microseconds>(t_fenced - t_submit).count();
@@ -1572,6 +2020,10 @@ private:
             bool ok_r = ok_l && nvenc_.EncodeEye(1, need_idr, nal_buf_r_, idr_r);
             const int64_t enc_finish_ms = NowEpochMs();
             auto t_enc_end = std::chrono::steady_clock::now();
+            const int64_t enc_us =
+                std::chrono::duration_cast<std::chrono::microseconds>(t_enc_end - t_enc_begin).count();
+            if (out_aadt_us) *out_aadt_us = vk_aadt_us;
+            if (out_nvenc_us) *out_nvenc_us = enc_us;
 
             if (ok_l && ok_r) {
                 SendEncodedEyeLocked(0, fidx, cur_enc_codec, eye_w, eye_h, idr_l,
@@ -1585,7 +2037,6 @@ private:
             }
             if (timing_log_count_ < 5) {
                 ++timing_log_count_;
-                auto enc_us = std::chrono::duration_cast<std::chrono::microseconds>(t_enc_end - t_enc_begin).count();
                 if (auto* log = vr::VRDriverLog()) {
                     char msg[224];
                     std::snprintf(msg, sizeof(msg),
@@ -1596,7 +2047,7 @@ private:
                     log->Log(msg);
                 }
             }
-            return;
+            return ok_l && ok_r;
         }
 
         // Fallback SHM path (non-NVIDIA GPUs)
@@ -1618,11 +2069,15 @@ private:
         std::memcpy(shm_ptr_ + kShmHeaderSize, staging_mapped_, bytes);
         hdr->seq.store(seq + 2, std::memory_order_release); // even = stable
         auto t_copied = std::chrono::steady_clock::now();
+        const int64_t wait_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(t_fenced - t_submit).count();
+        const int64_t copy_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(t_copied - t_fenced).count();
+        if (out_aadt_us) *out_aadt_us = wait_us;
+        if (out_nvenc_us) *out_nvenc_us = copy_us;
 
         if (timing_log_count_ < 5) {
             ++timing_log_count_;
-            auto wait_us = std::chrono::duration_cast<std::chrono::microseconds>(t_fenced - t_submit).count();
-            auto copy_us = std::chrono::duration_cast<std::chrono::microseconds>(t_copied - t_fenced).count();
             if (auto* log = vr::VRDriverLog()) {
                 char msg[192];
                 std::snprintf(msg, sizeof(msg),
@@ -1632,6 +2087,7 @@ private:
                 log->Log(msg);
             }
         }
+        return true;
     }
     bool InitLocked() {
         OpenShm();
@@ -1649,7 +2105,7 @@ private:
         VkApplicationInfo app{};
         app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
         app.pApplicationName = "pico_connect_linux_driver";
-        app.apiVersion = VK_API_VERSION_1_1;
+        app.apiVersion = VK_API_VERSION_1_2;
 
         auto pfn_enum_inst_ext = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
             pfn_get_inst_(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties"));
@@ -1668,6 +2124,7 @@ private:
             }
         };
         try_add_inst_ext(VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME);
+        try_add_inst_ext(VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME);
         try_add_inst_ext(VK_KHR_SURFACE_EXTENSION_NAME);
         try_add_inst_ext(VK_KHR_DISPLAY_EXTENSION_NAME);
         try_add_inst_ext(VK_EXT_DIRECT_MODE_DISPLAY_EXTENSION_NAME);
@@ -1679,11 +2136,16 @@ private:
         ici.enabledExtensionCount = static_cast<uint32_t>(inst_exts.size());
         ici.ppEnabledExtensionNames = inst_exts.empty() ? nullptr : inst_exts.data();
 
+        bool vk12_inst = true;
         if (pfn_create_inst(&ici, nullptr, &instance_) != VK_SUCCESS) {
-            ici.enabledExtensionCount = 0;
-            ici.ppEnabledExtensionNames = nullptr;
+            app.apiVersion = VK_API_VERSION_1_1;
+            vk12_inst = false;
             if (pfn_create_inst(&ici, nullptr, &instance_) != VK_SUCCESS) {
-                return false;
+                ici.enabledExtensionCount = 0;
+                ici.ppEnabledExtensionNames = nullptr;
+                if (pfn_create_inst(&ici, nullptr, &instance_) != VK_SUCCESS) {
+                    return false;
+                }
             }
         }
 
@@ -1760,32 +2222,78 @@ private:
             VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,
             VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
         };
+        bool has_ext_sem = false;
+        bool has_ext_sem_fd = false;
         if (auto pfn_enum_dev_ext = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
                 pfn_get_inst_(instance_, "vkEnumerateDeviceExtensionProperties"))) {
             uint32_t cnt = 0;
             if (pfn_enum_dev_ext(phys_, nullptr, &cnt, nullptr) == VK_SUCCESS && cnt > 0) {
                 std::vector<VkExtensionProperties> props(cnt);
                 pfn_enum_dev_ext(phys_, nullptr, &cnt, props.data());
-                for (const auto& p : props) {
-                    if (std::strcmp(p.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) {
-                        dev_exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
-                        break;
+                auto has_ext = [&](const char* name) {
+                    for (const auto& p : props) {
+                        if (std::strcmp(p.extensionName, name) == 0) return true;
                     }
+                    return false;
+                };
+                if (has_ext(VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
+                    dev_exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+                }
+                if (has_ext(VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME) &&
+                    has_ext(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME)) {
+                    dev_exts.push_back(VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME);
+                    dev_exts.push_back(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
+                    has_ext_sem = true;
+                    has_ext_sem_fd = true;
                 }
             }
         }
+
+        // Enable Vulkan 1.2 timeline semaphores so we can wait directly on SteamVR's
+        // per-texture OPAQUE_FD timeline semaphores (exact GPU sync on NVIDIA Linux!).
+        bool want_timeline = false;
+        VkPhysicalDeviceTimelineSemaphoreFeatures tl_feat{};
+        tl_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+        if (vk12_inst && has_ext_sem && has_ext_sem_fd) {
+            VkPhysicalDeviceProperties dev_props{};
+            pfn_get_phys_props_(phys_, &dev_props);
+            if (dev_props.apiVersion >= VK_API_VERSION_1_2) {
+                if (pfn_get_phys_feats2_) {
+                    VkPhysicalDeviceFeatures2 feats2{};
+                    feats2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+                    feats2.pNext = &tl_feat;
+                    pfn_get_phys_feats2_(phys_, &feats2);
+                    want_timeline = (tl_feat.timelineSemaphore == VK_TRUE);
+                } else {
+                    tl_feat.timelineSemaphore = VK_TRUE;
+                    want_timeline = true;
+                }
+            }
+        }
+
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.pNext = want_timeline ? &tl_feat : nullptr;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.enabledExtensionCount = static_cast<uint32_t>(dev_exts.size());
         dci.ppEnabledExtensionNames = dev_exts.data();
 
         if (pfn_create_device_(phys_, &dci, nullptr, &device_) != VK_SUCCESS) {
-            return false;
+            if (want_timeline) {
+                want_timeline = false;
+                dci.pNext = nullptr;
+                if (pfn_create_device_(phys_, &dci, nullptr, &device_) != VK_SUCCESS) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
         }
 
         LoadDeviceProcs();
+        has_timeline_sem_ =
+            want_timeline && pfn_create_sem_ && pfn_destroy_sem_ && pfn_wait_sems_ && pfn_import_sem_fd_;
         if (!pfn_create_image_ || !pfn_alloc_mem_ || !pfn_bind_img_mem_ || !pfn_queue_submit_) {
             return false;
         }
@@ -1829,6 +2337,7 @@ private:
         dp_out_.Shutdown();
         DestroyNvencExportLocked();
         CloseEncodedSockLocked();
+        DestroyAllTimelineSemsLocked();
         DestroyAllTexturesLocked();
         DestroyResolveImageLocked();
         DestroyStreamAadtLocked();
@@ -1969,6 +2478,10 @@ private:
 
     void DestroySingleTextureLocked(vr::SharedTextureHandle_t h) {
         if (h == 0) return;
+        uint64_t sem_h = steamvr_sync_.ForgetTexture(h);
+        if (sem_h != 0) {
+            DestroyTimelineSemLocked(sem_h);
+        }
         auto it = textures_.find(h);
         if (it != textures_.end()) {
             dp_out_.NotifyImportedImageDestroyed(it->second.image);
@@ -2629,6 +3142,7 @@ private:
         LoadInst(pfn_enum_phys_, "vkEnumeratePhysicalDevices");
         LoadInst(pfn_get_phys_props_, "vkGetPhysicalDeviceProperties");
         LoadInst(pfn_get_phys_props2_, "vkGetPhysicalDeviceProperties2");
+        LoadInst(pfn_get_phys_feats2_, "vkGetPhysicalDeviceFeatures2");
         LoadInst(pfn_get_mem_props_, "vkGetPhysicalDeviceMemoryProperties");
         LoadInst(pfn_get_qf_props_, "vkGetPhysicalDeviceQueueFamilyProperties");
         LoadInst(pfn_create_device_, "vkCreateDevice");
@@ -2694,6 +3208,10 @@ private:
         LoadDev(pfn_cmd_set_sc_, "vkCmdSetScissor");
         LoadDev(pfn_cmd_draw_, "vkCmdDraw");
         LoadDev(pfn_get_mem_fd_, "vkGetMemoryFdKHR");
+        LoadDev(pfn_create_sem_, "vkCreateSemaphore");
+        LoadDev(pfn_destroy_sem_, "vkDestroySemaphore");
+        LoadDev(pfn_wait_sems_, "vkWaitSemaphores");
+        LoadDev(pfn_import_sem_fd_, "vkImportSemaphoreFdKHR");
     }
 
     // Lock ordering: enc_mu_ -> present_mu_ -> dp_meta_mu_ (job_mu_ and vsync_mu_ are leaf locks).
@@ -2755,7 +3273,21 @@ private:
     uint32_t enc_frame_index_ = 0;
     uint32_t last_idr_seq_ = 0;
     bool logged_sync_fd_mode_ = false;
+    bool dma_buf_sync_supported_ = true;
+    bool has_timeline_sem_ = false;
+    uint32_t tl_fail_log_count_ = 0;
     uint64_t swap_generation_ = 0;
+    SteamVrSync steamvr_sync_;
+    std::unordered_map<uint64_t, VkSemaphore> timeline_sems_;
+
+    // PostPresent hold (only for vrcompositor-owned textures, released right after GPU read)
+    uint64_t present_frame_ = 0;
+    std::mutex read_mu_;
+    std::condition_variable read_cv_;
+    uint64_t last_queued_frame_ = 0;
+    uint64_t last_read_frame_ = 0;
+    bool hold_until_read_ = false;
+    bool queued_this_present_ = false;
 
     // ALVR Linux Direct-Mode VSync grid & async EncodeWorker state
     std::atomic<int64_t> vsync_interval_ns_{11'111'111LL};
@@ -2814,6 +3346,7 @@ private:
     PFN_vkEnumeratePhysicalDevices pfn_enum_phys_ = nullptr;
     PFN_vkGetPhysicalDeviceProperties pfn_get_phys_props_ = nullptr;
     PFN_vkGetPhysicalDeviceProperties2 pfn_get_phys_props2_ = nullptr;
+    PFN_vkGetPhysicalDeviceFeatures2 pfn_get_phys_feats2_ = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties pfn_get_mem_props_ = nullptr;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties pfn_get_qf_props_ = nullptr;
     PFN_vkCreateDevice pfn_create_device_ = nullptr;
@@ -2876,6 +3409,10 @@ private:
     PFN_vkCmdSetScissor pfn_cmd_set_sc_ = nullptr;
     PFN_vkCmdDraw pfn_cmd_draw_ = nullptr;
     PFN_vkGetMemoryFdKHR pfn_get_mem_fd_ = nullptr;
+    PFN_vkCreateSemaphore pfn_create_sem_ = nullptr;
+    PFN_vkDestroySemaphore pfn_destroy_sem_ = nullptr;
+    PFN_vkWaitSemaphores pfn_wait_sems_ = nullptr;
+    PFN_vkImportSemaphoreFdKHR pfn_import_sem_fd_ = nullptr;
 };
 
 class PicoHmdDevice : public vr::ITrackedDeviceServerDriver,
@@ -3637,6 +4174,8 @@ public:
         vr::VRProperties()->SetInt32Property(prop_container_, vr::Prop_ControllerHandSelectionPriority_Int32, -1);
         // Critical for optical camera-tracked hands: disables aggressive IMU velocity extrapolation!
         vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_DeviceHasNoIMU_Bool, true);
+        vr::VRProperties()->SetUint64Property(prop_container_, vr::Prop_SupportedButtons_Uint64,
+                                              0xFFFFFFFFFFFFFFFFULL);
 
         const char* side_str = is_left_ ? "left" : "right";
         auto set_icon = [&](vr::ETrackedDeviceProperty prop, const char* suffix) {
@@ -3654,6 +4193,9 @@ public:
         set_icon(vr::Prop_NamedIconPathDeviceAlertLow_String, "ready_info.png");
 
         auto* inp = vr::VRDriverInput();
+        inp->CreateScalarComponent(prop_container_, "/input/trigger/value", &trigger_val_,
+                                   vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided);
+        inp->CreateBooleanComponent(prop_container_, "/input/trigger/touch", &trigger_touch_);
         auto rc_val = inp->CreateScalarComponent(prop_container_, "/input/index_pinch/value", &index_pinch_,
                                                  vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided);
         auto rc_clk = inp->CreateBooleanComponent(prop_container_, "/input/index_pinch/click", &index_pinch_click_);
@@ -3677,9 +4219,6 @@ public:
                                    vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided);
         inp->CreateBooleanComponent(prop_container_, "/input/grip/click", &grip_click_);
         inp->CreateBooleanComponent(prop_container_, "/input/index_point/touch", &index_point_);
-        if (is_left_) {
-            inp->CreateBooleanComponent(prop_container_, "/input/system/click", &system_click_);
-        }
         inp->CreatePoseComponent(prop_container_, "/pose/grip", &pose_grip_);
         inp->CreatePoseComponent(prop_container_, "/pose/tip", &pose_tip_);
         inp->CreateHapticComponent(prop_container_, "/output/haptic", &haptic_);
@@ -3765,10 +4304,12 @@ public:
                 palm_filter_.Update(wrist_filter_.pos, wrist_filter_.rot, dt, 10.0f, 1.0f, 0.5f);
             }
 
-            // Smooth `/pose/tip` laser aim ray with fast 4 Hz One-Euro + subtle 0.35 deg deadzone
-            // (SteamVR's own `LockMousePosition` binding handles pinch-click cursor freeze with zero lag!)
+            // True One-Euro laser ray filter:
+            // - Holding still: 1.2 Hz cutoff + 3mm / 0.68 deg quadratic deadzone eliminates optical ray wobble
+            // - Moving hand: high beta (18 pos / 10 rot) ramps cutoff to 15-25 Hz immediately (zero lag!)
+            const bool aim_pose_valid = (hand.aim_valid & 1u) != 0;
             bool tip_valid = false;
-            if (hand.aim_valid != 0) {
+            if (aim_pose_valid) {
                 Vec3 ap{hand.aim_pos[0], hand.aim_pos[1], hand.aim_pos[2]};
                 float dx = ap.x - wrist_filter_.pos.x;
                 float dy = ap.y - wrist_filter_.pos.y;
@@ -3776,7 +4317,7 @@ public:
                 if (std::isfinite(dx) && std::isfinite(dy) && std::isfinite(dz) &&
                     (dx * dx + dy * dy + dz * dz) < 0.36f) {
                     tip_filter_.Update(ap, QuatFromXyzw(hand.aim_rot), dt,
-                                       4.0f, 1.2f, 0.5f, 0.0015f, 0.006f);
+                                       1.2f, 18.0f, 10.0f, 0.003f, 0.012f);
                     tip_valid = true;
                 }
             }
@@ -3784,7 +4325,7 @@ public:
                 // Default neutral forward ray from palm until first valid aim pose arrives
                 Vec3 def_tip = palm_filter_.pos;
                 tip_filter_.Update(def_tip, palm_filter_.rot, dt,
-                                   4.0f, 1.2f, 0.5f, 0.0015f, 0.006f);
+                                   1.2f, 18.0f, 10.0f, 0.003f, 0.012f);
             }
 
             // Smooth all 26 OpenXR joints lightly (14 Hz) for instant finger response
@@ -3859,22 +4400,29 @@ public:
             }
             return st;
         };
-        bool idx_c = latch(idx_latched_, idx_v, 0.70f, 0.50f);
-        bool mid_c = latch(mid_latched_, mid_v, 0.70f, 0.50f);
-        bool rng_c = latch(rng_latched_, rng_v, 0.75f, 0.55f);
-        bool pnk_c = latch(pnk_latched_, pnk_v, 0.75f, 0.55f);
-        bool grp_c = latch(grp_latched_, grp_v, 0.70f, 0.50f);
-        if (idx_c && !logged_first_pinch_) {
-            logged_first_pinch_ = true;
+        const bool prev_idx_c = idx_latched_;
+        bool idx_c = latch(idx_latched_, idx_v, 0.65f, 0.45f);
+        bool mid_c = latch(mid_latched_, mid_v, 0.65f, 0.45f);
+        bool rng_c = latch(rng_latched_, rng_v, 0.70f, 0.50f);
+        bool pnk_c = latch(pnk_latched_, pnk_v, 0.70f, 0.50f);
+        bool grp_c = latch(grp_latched_, grp_v, 0.65f, 0.45f);
+        if (idx_c != prev_idx_c && pinch_log_count_ < 20) {
+            ++pinch_log_count_;
             if (auto* log = vr::VRDriverLog()) {
-                char msg[160];
+                char msg[180];
                 std::snprintf(msg, sizeof(msg),
-                              "[pico_linux] PicoHandDevice(%s) first index pinch click! idx=%.2f mid=%.2f grp=%.2f\n",
-                              is_left_ ? "L" : "R", idx_v, mid_v, grp_v);
+                              "[pico_linux] PicoHandDevice(%s) pinch %s (#%u): idx=%.2f mid=%.2f grp=%.2f aim_flags=0x%x\n",
+                              is_left_ ? "L" : "R", idx_c ? "DOWN" : "UP", pinch_log_count_,
+                              idx_v, mid_v, grp_v, hand.aim_valid);
                 log->Log(msg);
             }
         }
 
+        const bool aim_ok = (hand.aim_valid & 1u) != 0;
+        inp->UpdateScalarComponent(trigger_val_, idx_v, 0.0);
+        // Keep `/input/trigger/touch` active while aiming or pinching so WayVR (`movemouse`)
+        // and Oculus-remapped overlays track the laser cursor continuously!
+        inp->UpdateBooleanComponent(trigger_touch_, aim_ok || idx_v >= 0.10f, 0.0);
         inp->UpdateScalarComponent(index_pinch_, idx_v, 0.0);
         inp->UpdateBooleanComponent(index_pinch_click_, idx_c, 0.0);
         inp->UpdateScalarComponent(middle_pinch_, mid_v, 0.0);
@@ -3885,12 +4433,7 @@ public:
         inp->UpdateBooleanComponent(pinky_pinch_click_, pnk_c, 0.0);
         inp->UpdateScalarComponent(grip_val_, grp_v, 0.0);
         inp->UpdateBooleanComponent(grip_click_, grp_c, 0.0);
-        inp->UpdateBooleanComponent(index_point_, (hand.aim_valid != 0) && (idx_v < 0.25f) && (grp_v < 0.25f), 0.0);
-
-        if (is_left_) {
-            bool sys_c = latch(sys_latched_, pnk_v, 0.85f, 0.60f);
-            inp->UpdateBooleanComponent(system_click_, sys_c, 0.0);
-        }
+        inp->UpdateBooleanComponent(index_point_, aim_ok && (idx_v < 0.25f) && (grp_v < 0.25f), 0.0);
 
         // Stream full 31-bone smoothed OpenVR Skeletal Input!
         if (skeleton_ != vr::k_ulInvalidInputComponentHandle) {
@@ -3922,7 +4465,7 @@ private:
     bool is_left_;
     bool was_connected_ = false;
     bool has_last_tp_ = false;
-    bool logged_first_pinch_ = false;
+    uint32_t pinch_log_count_ = 0;
     bool idx_latched_ = false;
     bool mid_latched_ = false;
     bool rng_latched_ = false;
@@ -3942,6 +4485,7 @@ private:
     OneEuroPoseFilter joint_filters_[kHandJointCount]{};
     BridgeHandData smoothed_hand_{};
 
+    vr::VRInputComponentHandle_t trigger_val_{}, trigger_touch_{};
     vr::VRInputComponentHandle_t index_pinch_{}, middle_pinch_{}, ring_pinch_{}, pinky_pinch_{};
     vr::VRInputComponentHandle_t index_pinch_click_{}, middle_pinch_click_{}, ring_pinch_click_{}, pinky_pinch_click_{};
     vr::VRInputComponentHandle_t grip_val_{}, grip_click_{}, index_point_{}, system_click_{}, haptic_{};

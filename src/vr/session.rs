@@ -214,6 +214,7 @@ pub struct HandSnapshot {
     pub click_strength: f32,
     pub grasp_value: f32,
     pub poke_active: bool,
+    pub menu_pressed: bool,
 }
 
 impl Default for HandSnapshot {
@@ -233,6 +234,7 @@ impl Default for HandSnapshot {
             click_strength: 0.0,
             grasp_value: 0.0,
             poke_active: false,
+            menu_pressed: false,
         }
     }
 }
@@ -255,6 +257,7 @@ impl HandSnapshot {
         self.click_strength = 0.0;
         self.grasp_value = 0.0;
         self.poke_active = false;
+        self.menu_pressed = false;
         self.joints = [HandJointPose::default(); HAND_JOINT_COUNT];
     }
 
@@ -318,6 +321,7 @@ impl HandSnapshot {
         self.click_strength = 0.0;
         self.grasp_value = 0.0;
         self.poke_active = false;
+        self.menu_pressed = false;
 
         if let Some(aim) = &h.aim_state {
             self.pinch_index = sanitize_unit01(aim.pinch_strength_index);
@@ -340,6 +344,9 @@ impl HandSnapshot {
             }
             if (aim.status & 0x20) != 0 {
                 self.pinch_little = 1.0;
+            }
+            if (aim.status & 0x100) != 0 {
+                self.menu_pressed = true;
             }
             // OpenXR XR_FB_hand_tracking_aim: bit 0 = COMPUTED, bit 1 = VALID (0x2).
             // Require VALID bit (0x2) so unvalidated/noisy computed rays never cause pointer jumps!
@@ -409,27 +416,37 @@ impl HandSnapshot {
             }
         }
 
-        // Geometric 3D thumb-tip (joint 5) to fingertip pinch fusion:
-        // guarantees reliable pinch/click on PICO runtimes where aim_state/interaction_state
-        // scalars stay 0 or lag behind physical finger contact!
+        // ALVR `hand_gestures.rs` finger-radius-aware 3D thumb-tip (joint 5) to fingertip pinch fusion:
+        // subtracting thumb + fingertip radii measures skin-to-skin distance rather than bone centers,
+        // so natural comfortable fingertip contact cleanly reaches 1.0 every time.
         if self.joints[5].valid {
             let thumb = self.joints[5].pos;
-            let tip_pinch = |tip_idx: usize| -> f32 {
+            let thumb_r = if self.joints[5].radius > 0.003 && self.joints[5].radius < 0.025 {
+                self.joints[5].radius
+            } else {
+                0.0075
+            };
+            let tip_pinch = |tip_idx: usize, fallback_r: f32| -> f32 {
                 if !self.joints[tip_idx].valid {
                     return 0.0;
                 }
                 let tip = self.joints[tip_idx].pos;
+                let tip_r = if self.joints[tip_idx].radius > 0.003 && self.joints[tip_idx].radius < 0.025 {
+                    self.joints[tip_idx].radius
+                } else {
+                    fallback_r
+                };
                 let dx = tip[0] - thumb[0];
                 let dy = tip[1] - thumb[1];
                 let dz = tip[2] - thumb[2];
-                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-                // 4.2 cm -> 0.0 (open), 1.8 cm -> 1.0 (pinched)
-                ((0.042 - dist) / (0.042 - 0.018)).clamp(0.0, 1.0)
+                let surface_dist = ((dx * dx + dy * dy + dz * dz).sqrt() - (thumb_r + tip_r)).max(0.0);
+                // 2.8 cm surface gap -> 0.0 (open), 0.5 cm surface gap -> 1.0 (pinched)
+                ((0.028 - surface_dist) / (0.028 - 0.005)).clamp(0.0, 1.0)
             };
-            let g_idx = tip_pinch(10);
-            let g_mid = tip_pinch(15);
-            let g_rng = tip_pinch(20);
-            let g_pnk = tip_pinch(25);
+            let g_idx = tip_pinch(10, 0.0065);
+            let g_mid = tip_pinch(15, 0.0065);
+            let g_rng = tip_pinch(20, 0.0060);
+            let g_pnk = tip_pinch(25, 0.0050);
             self.pinch_index = self.pinch_index.max(g_idx);
             self.pinch_middle = self.pinch_middle.max(g_mid);
             self.pinch_ring = self.pinch_ring.max(g_rng);
