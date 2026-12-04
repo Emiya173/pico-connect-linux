@@ -264,7 +264,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let cfg = ServerConfig {
-        service_id: format!("pico-linux-{}", &Uuid::new_v4().to_string()[..8]),
+        service_id: format!("xre_{}", &Uuid::new_v4().to_string()[..8]),
         device_id: Uuid::new_v4().to_string(),
         device_name: args.name,
         device_os_type: args.os_type,

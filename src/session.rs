@@ -168,7 +168,7 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            service_id: format!("pico-linux-{}", &Uuid::new_v4().to_string()[..8]),
+            service_id: format!("xre_{}", &Uuid::new_v4().to_string()[..8]),
             device_id: Uuid::new_v4().to_string(),
             device_name: "Linux-PICO-Host".to_string(),
             device_os_type: "Windows".to_string(),
@@ -1006,9 +1006,14 @@ impl PeerSession {
     }
 
     fn handle_channel0_service_event(&mut self, em: &EventMessage) -> anyhow::Result<()> {
-        let etype = String::from_utf8_lossy(&em.event_type);
-        match etype.as_ref() {
-            event_types::ALLOCATE_SWITCH_CHANNEL | "AllocateSwitchChannelEvent" => {
+        let raw_etype = String::from_utf8_lossy(&em.event_type);
+        let etype = if raw_etype.contains('.') {
+            raw_etype.into_owned()
+        } else {
+            format!("ps_rpc.{raw_etype}")
+        };
+        match etype.as_str() {
+            event_types::ALLOCATE_SWITCH_CHANNEL | "ps_rpc.AllocateSwitchChannelEvent" => {
                 let ev = AllocateSwitchChannelEvent::decode(em.contents.as_slice())?;
                 info!(
                     switch_type = %ev.switch_type,
@@ -1024,7 +1029,7 @@ impl PeerSession {
                         .insert(ch, ChannelRole::PicoConnectSwitch);
                 }
             }
-            event_types::RELEASE_SWITCH_CHANNEL | "ReleaseSwitchChannelEvent" => {
+            event_types::RELEASE_SWITCH_CHANNEL | "ps_rpc.ReleaseSwitchChannelEvent" => {
                 let ev = ReleaseSwitchChannelEvent::decode(em.contents.as_slice())?;
                 info!(
                     switch_type = %ev.switch_type,
@@ -1173,7 +1178,7 @@ impl PeerSession {
                         let resp = CompatibleConnectPeerServiceResp {
                             result: ok_result(),
                             service_id: self.cfg.service_id.clone(),
-                            service_name: "PICO Streaming Service".to_string(),
+                            service_name: "StreamingServiceExternal".to_string(),
                             service_version: "2.5.6.7".to_string(),
                             device_id: self.cfg.device_id.clone(),
                             device_name: self.cfg.device_name.clone(),
@@ -1227,8 +1232,17 @@ impl PeerSession {
                     streaming_cmd::PROCESS_SERVICE_REQUEST => {
                         let em = EventMessage::decode(req.body.as_slice())?;
                         self.handle_channel0_service_event(&em)?;
-                        let empty = EventMessage::default();
-                        let wire = encode_response_proto(req.request_id, 0, &empty);
+                        // Official peer expects `EventMessage { contents: ps_rpc::Result("Success") }`
+                        let ok_em = EventMessage {
+                            event_id: 0,
+                            event_type: Vec::new(),
+                            contents: crate::proto::ps_rpc::Result {
+                                result_code: 0,
+                                description: "Success".to_string(),
+                            }
+                            .encode_to_vec(),
+                        };
+                        let wire = encode_response_proto(req.request_id, 0, &ok_em);
                         self.sender.send(CHANNEL_RPC_MAIN, wire).await?;
                     }
                     streaming_cmd::COMPATIBLE_CREATE_SESSION => {
@@ -1379,7 +1393,12 @@ impl PeerSession {
         reply_req_id: Option<u32>,
         channel: u8,
     ) -> anyhow::Result<()> {
-        let etype = String::from_utf8_lossy(&em.event_type).to_string();
+        let raw_etype = String::from_utf8_lossy(&em.event_type);
+        let etype = if raw_etype.contains('.') {
+            raw_etype.into_owned()
+        } else {
+            format!("ps_rpc.pico_connect.{raw_etype}")
+        };
         match etype.as_str() {
             // ======================== HANDSHAKE & PERMISSION ========================
             event_types::APPLY_CONNECT_PERMISSION_REQ => {
@@ -1391,6 +1410,17 @@ impl PeerSession {
                 if req.device_info.is_some() {
                     self.hmd_device_info = req.device_info;
                 }
+                push_runtime_log(
+                    &self.status,
+                    format!(
+                        "HMD permission approved (visible in headset list): {} ({})",
+                        self.hmd_device_info
+                            .as_ref()
+                            .map(|d| d.device_name.as_str())
+                            .unwrap_or("PICO HMD"),
+                        self.sender.peer_addr()
+                    ),
+                );
                 let resp = ApplyConnectPermissionResponse {
                     result: ok_result(),
                     device_info: Some(self.cfg.local_device_info()),
@@ -2044,7 +2074,7 @@ impl PeerSession {
                 }
             }
             other => {
-                debug!(event_type = %other, len = em.contents.len(), "unhandled PICOConnect event");
+                info!(event_type = %other, len = em.contents.len(), "unhandled PICOConnect switch event");
             }
         }
         Ok(())
@@ -2056,8 +2086,13 @@ impl PeerSession {
             RpcMessage::Request(req) => EventMessage::decode(req.body.as_slice())?,
             _ => return Ok(()),
         };
-        let etype = String::from_utf8_lossy(&em.event_type);
-        match etype.as_ref() {
+        let raw_etype = String::from_utf8_lossy(&em.event_type);
+        let etype = if raw_etype.contains('.') {
+            raw_etype.into_owned()
+        } else {
+            format!("ps_rpc.{raw_etype}")
+        };
+        match etype.as_str() {
             event_types::DEVICE_POSE => {
                 if let Ok(ev) = DevicePoseEvent::decode(em.contents.as_slice()) {
                     self.vr_hub.on_device_pose(&ev);

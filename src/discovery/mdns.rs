@@ -76,7 +76,7 @@ pub fn spawn_mdns_discovery(
                         .next()
                         .unwrap_or(fullname)
                         .to_string();
-                    if instance_id == local_service_id {
+                    if instance_id == local_service_id || instance_id.starts_with("xre_") {
                         continue;
                     }
                     let port = info.get_port();

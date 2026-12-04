@@ -33,6 +33,40 @@ fn bind_reusable_udp(port: u16) -> anyhow::Result<UdpSocket> {
     Ok(UdpSocket::from_std(std_sock)?)
 }
 
+fn directed_ipv4_broadcasts() -> Vec<Ipv4Addr> {
+    let mut addrs = Vec::new();
+    #[cfg(unix)]
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) == 0 && !ifap.is_null() {
+            let mut cur = ifap;
+            while !cur.is_null() {
+                let ifa = &*cur;
+                let flags = ifa.ifa_flags as i32;
+                let is_up = (flags & libc::IFF_UP) != 0;
+                let is_bcast = (flags & libc::IFF_BROADCAST) != 0;
+                let is_loopback = (flags & libc::IFF_LOOPBACK) != 0;
+                if is_up && is_bcast && !is_loopback && !ifa.ifa_ifu.is_null() {
+                    let sa = &*ifa.ifa_ifu;
+                    if sa.sa_family as i32 == libc::AF_INET {
+                        let sin = &*(ifa.ifa_ifu as *const libc::sockaddr_in);
+                        let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                        if !ip.is_unspecified() && !ip.is_loopback() && !addrs.contains(&ip) {
+                            addrs.push(ip);
+                        }
+                    }
+                }
+                cur = ifa.ifa_next;
+            }
+            libc::freeifaddrs(ifap);
+        }
+    }
+    if !addrs.contains(&Ipv4Addr::BROADCAST) {
+        addrs.push(Ipv4Addr::BROADCAST);
+    }
+    addrs
+}
+
 /// Spawn stoppable UDP broadcast announce + listen loops on all three PICO discovery ports.
 pub fn spawn_udp_broadcast_discovery(
     local_service_id: String,
@@ -65,7 +99,6 @@ pub fn spawn_udp_broadcast_discovery(
                 port: tcp_service_port as u32,
             };
             let announce_bytes = announce.encode_to_vec();
-            let bcast_dst = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, bcast_port));
 
             let mut interval = tokio::time::interval(Duration::from_secs(2));
             let mut buf = vec![0u8; 4096];
@@ -82,15 +115,23 @@ pub fn spawn_udp_broadcast_discovery(
                         break;
                     }
                     _ = interval.tick() => {
-                        if let Err(e) = sock.send_to(&announce_bytes, bcast_dst).await {
-                            debug!(port = bcast_port, "UDP broadcast send error: {e}");
+                        for ip in directed_ipv4_broadcasts() {
+                            let dst = SocketAddr::V4(SocketAddrV4::new(ip, bcast_port));
+                            if let Err(e) = sock.send_to(&announce_bytes, dst).await {
+                                debug!(port = bcast_port, dst = %dst, "UDP broadcast send error: {e}");
+                            }
                         }
                     }
                     recv = sock.recv_from(&mut buf) => {
                         match recv {
                             Ok((n, src_addr)) => {
                                 if let Ok(msg) = BroadcastMessage::decode(&buf[..n]) {
-                                    if msg.password == BROADCAST_PASSWORD && msg.id != local_id && msg.port > 0 && msg.port <= 65535 {
+                                    if msg.password == BROADCAST_PASSWORD
+                                        && msg.id != local_id
+                                        && !msg.id.starts_with("xre_")
+                                        && msg.port > 0
+                                        && msg.port <= 65535
+                                    {
                                         let peer_addr = SocketAddr::new(src_addr.ip(), msg.port as u16);
                                         debug!(
                                             udp_port = bcast_port,

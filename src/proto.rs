@@ -22,9 +22,9 @@ pub mod ps_rpc {
 
 /// Exact protobuf full_name strings used in `ps_rpc.EventMessage.event_type` on the wire.
 pub mod event_types {
-    // Channel 0 service events
-    pub const ALLOCATE_SWITCH_CHANNEL: &str = "ps_rpc.AllocateSwitchChannelEvent";
-    pub const RELEASE_SWITCH_CHANNEL: &str = "ps_rpc.ReleaseSwitchChannelEvent";
+    // Channel 0 service events (verified exact short wire names on live PICO Space Pro / swan)
+    pub const ALLOCATE_SWITCH_CHANNEL: &str = "AllocateSwitchChannelEvent";
+    pub const RELEASE_SWITCH_CHANNEL: &str = "ReleaseSwitchChannelEvent";
 
     // Switch type string for PICO Connect (`SwitchPicoConnectExternal::GetSwitchType()`)
     pub const SWITCH_TYPE_PICO_CONNECT: &str = "PICOConnect";

@@ -192,7 +192,7 @@ impl PicoGuiApp {
         if self.handle.is_some() {
             return;
         }
-        self.cfg.service_id = format!("pico-linux-{}", &Uuid::new_v4().to_string()[..8]);
+        self.cfg.service_id = format!("xre_{}", &Uuid::new_v4().to_string()[..8]);
 
         let ipc_path = std::env::var("XDG_RUNTIME_DIR")
             .map(|d| PathBuf::from(d).join("pico-connect-vr.sock"))
