@@ -1,0 +1,172 @@
+syntax = "proto3";
+
+package ps_rpc;
+
+import public "ps_rpc/common.proto";
+import public "ps_rpc/streaming/common.proto";
+import public "ps_rpc/streaming/mr/pico_spatial_sensing.proto";
+import public "ps_rpc/streaming/mr/pico_spatial_mesh.proto";
+import public "ps_rpc/streaming/mr/pico_spatial_anchor.proto";
+import public "ps_rpc/streaming/mr/pico_scene_capture.proto";
+
+message CreateSenseDataProviderPICO {
+  uint64 provider = 2001;
+  oneof create_info {
+    ps_rpc.SenseDataProviderCreateInfoSpatialAnchorPICO spatial_anchor = 1001;
+    ps_rpc.SenseDataProviderCreateInfoSpatialMeshPICO spatial_mesh = 1002;
+    ps_rpc.SenseDataProviderCreateInfoSceneCapturePICO scene_capture = 1003;
+  }
+}
+
+message StartSenseDataProviderAsyncPICO {
+  ps_rpc.SenseDataProviderStartInfoPICO start_info = 1001;
+  uint64 future = 1002;
+}
+
+message StartSenseDataProviderCompletePICO {
+  uint64 future = 1001;
+  ps_rpc.SenseDataProviderStartCompletionPICO completion = 1002;
+}
+
+message GetSenseDataProviderStatePICO {
+  uint64 provider = 1001;
+  ps_rpc.SenseDataProviderStatePICO state = 1002;
+}
+
+message QuerySenseDataAsyncPICO {
+  uint64 provider = 1001;
+  ps_rpc.SenseDataQueryInfoPICO query_info = 1002;
+  uint64 future = 1003;
+}
+
+message QuerySenseDataCompletePICO {
+  uint64 provider = 1001;
+  uint64 future = 1002;
+  ps_rpc.SenseDataQueryCompletionPICO completion = 1003;
+}
+
+message StopSenseDataProviderPICO {
+  uint64 provider = 1001;
+}
+
+message DestroySenseDataProviderPICO {
+  uint64 provider = 1001;
+}
+
+message DestroySenseDataSnapshotPICO {
+  uint64 snapshot = 1001;
+}
+
+message GetQueriedSenseDataPICO {
+  uint64 provider = 1001;
+  ps_rpc.QueriedSenseDataGetInfoPICO get_info = 1002;
+  ps_rpc.QueriedSenseDataPICO queried_sense_data = 1003;
+}
+
+message StartSceneCaptureAsyncPICO {
+  uint64 provider = 1001;
+  ps_rpc.SceneCaptureStartInfoPICO info = 1002;
+  uint64 future = 1003;
+}
+
+message StartSceneCaptureCompletePICO {
+  uint64 provider = 1001;
+  uint64 future = 1002;
+  ps_rpc.SceneCaptureStartCompletionPICO completion = 1003;
+}
+
+message RetrieveSpatialEntityAnchorPICO {
+  uint64 snapshot = 1001;
+  ps_rpc.SpatialEntityAnchorRetrieveInfoPICO retrieve_info = 1002;
+  uint64 anchor = 1003;
+}
+
+message GetSpatialEntityUuidPICO {
+  uint64 snapshot = 1001;
+  uint64 entity = 1002;
+  bytes uuid = 1003;
+}
+
+message EnumerateSpatialEntityComponentTypesPICO {
+  uint64 snapshot = 1001;
+  uint64 entity = 1002;
+  uint32 component_type_capacity_input = 1003;
+  uint32 component_type_count_output = 1004;
+  repeated ps_rpc.SpatialEntityComponentTypePICO component_types = 1005;
+}
+
+message GetSpatialEntityComponentDataPICO {
+  uint64 snapshot = 1001;
+  oneof get_info {
+    ps_rpc.SpatialEntityLocationGetInfoPICO location_get_info = 2001;
+    ps_rpc.SpatialEntitySemanticGetInfoPICO semantic_get_info = 2002;
+    ps_rpc.SpatialEntityBoundingBox2DGetInfoPICO bounding_box_2D_get_info = 2003;
+    ps_rpc.SpatialEntityPolygonGetInfoPICO polygon_get_info = 2004;
+    ps_rpc.SpatialEntityBoundingBox3DGetInfoPICO bounding_box_3D_get_info = 2005;
+    ps_rpc.SpatialEntityTriangleMeshGetInfoPICO triangle_mesh_get_info = 2006;
+  }
+  oneof component_data {
+    ps_rpc.SpatialEntityLocationDataPICO location_data = 3001;
+    ps_rpc.SpatialEntitySemanticDataPICO semantic_data = 3002;
+    ps_rpc.SpatialEntityBoundingBox2DDataPICO bounding_box_2D_data = 3003;
+    ps_rpc.SpatialEntityPolygonDataPICO polygon_data = 3004;
+    ps_rpc.SpatialEntityBoundingBox3DDataPICO bounding_box_3D_data = 3005;
+    ps_rpc.SpatialEntityTriangleMeshDataPICO triangle_mesh_data = 3006;
+  }
+}
+
+message CreateSpatialAnchorAsyncPICO {
+  uint64 provider = 1001;
+  ps_rpc.SpatialAnchorCreateInfoPICO create_info = 1002;
+  uint64 future = 1003;
+}
+
+message CreateSpatialAnchorCompletePICO {
+  uint64 provider = 1001;
+  uint64 future = 1002;
+  ps_rpc.SpatialAnchorCreateCompletionPICO completion = 1003;
+}
+
+message DestroyAnchorPICO {
+  uint64 anchor = 1001;
+}
+
+message GetAnchorUuidPICO {
+  uint64 anchor = 1001;
+  bytes uuid = 1002;
+}
+
+message LocateAnchorPICO {
+  uint64 anchor = 1001;
+  ps_rpc.AnchorLocateInfoPICO locate_info = 1002;
+  ps_rpc.SpaceLocationData location = 1003;
+}
+
+message PersistSpatialAnchorAsyncPICO {
+  uint64 provider = 1001;
+  ps_rpc.SpatialAnchorPersistInfoPICO info = 1002;
+  uint64 future = 1003;
+}
+
+message PersistSpatialAnchorCompletePICO {
+  uint64 provider = 1001;
+  uint64 future = 1002;
+  ps_rpc.SpatialAnchorPersistCompletionPICO completion = 1003;
+}
+
+message UnpersistSpatialAnchorAsyncPICO {
+  uint64 provider = 1001;
+  ps_rpc.SpatialAnchorUnpersistInfoPICO info = 1002;
+  uint64 future = 1003;
+}
+
+message UnpersistSpatialAnchorCompletePICO {
+  uint64 provider = 1001;
+  uint64 future = 1002;
+  ps_rpc.SpatialAnchorUnpersistCompletionPICO completion = 1003;
+}
+
+message PollFutureEXT {
+  uint64 future = 1001;
+  ps_rpc.FutureStateEXT future_state = 1002;
+}

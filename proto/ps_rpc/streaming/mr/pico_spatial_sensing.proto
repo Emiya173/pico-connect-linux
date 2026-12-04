@@ -1,0 +1,312 @@
+syntax = "proto3";
+
+package ps_rpc;
+
+import "google/protobuf/any.proto";
+import public "ps_rpc/common.proto";
+import public "ps_rpc/streaming/common.proto";
+
+enum FutureStateEXT {
+  kFutureStateEXT_Invalid = 0;
+  kFutureStateEXT_kPending = 1;
+  kFutureStateEXT_kReady = 2;
+  kFutureStateEXT_kMax = 2147483647;
+}
+
+enum SpatialStructType {
+  kSpatialEntityComponentDataTypeUnKnown = 0;
+  kSpatialEntityComponentTypesPICO = 1200389001;
+  kSpatialEntityLocationGetInfoPICO = 1200389002;
+  kSpatialEntityLocationDataPICO = 1200389003;
+  kSpatialEntitySemanticGetInfoPICO = 1200389004;
+  kSpatialEntitySemanticDataPICO = 1200389005;
+  kSpatialEntityBoundingBox2DGetInfoPICO = 1200389006;
+  kSpatialEntityBoundingBox2DDataPICO = 1200389007;
+  kSpatialEntityPolygonGetInfoPICO = 1200389008;
+  kSpatialEntityPolygonDataPICO = 1200389009;
+  kSpatialEntityBoundingBox3DGetInfoPICO = 1200389010;
+  kSpatialEntityBoundingBox3DDataPICO = 1200389011;
+  kSpatialEntityTriangleMeshGetInfoPICO = 1200389012;
+  kSpatialEntityTriangleMeshDataPICO = 1200389013;
+  kSenseDataProviderStartCompletionPICO = 1200389014;
+  kEventDataSenseDataProviderStateChangedPICO = 1200389015;
+  kSenseDataFilterUuidPICO = 1200389016;
+  kSenseDataFilterSemanticPICO = 1200389017;
+  kSenseDataQueryCompletionPICO = 1200389019;
+  kEventDataSenseDataUpdatedPICO = 1200389023;
+  kSenseDataProviderCreateInfoSpatialAnchorPICO = 1200390001;
+  kSenseDataProviderCreateInfoSpatialMeshPICO = 1200393001;
+  kSceneCaptureStartInfoPICO = 1200392001;
+  kSceneCaptureStartCompletionPICO = 1200392002;
+  kSenseDataProviderCreateInfoSceneCapturePICO = 1200392003;
+  kSenseDataProviderCreateInfoAutoSceneCapturePICO = 1200394001;
+  kSpatialEntityAutoSceneCaptureResultGetInfoPICO = 1200394002;
+  kSpatialEntityComponentGetAutoSceneCaptureResultInfoPICO = 1200394003;
+  kEventDataAutoSceneCaptureUpdatePICO = 1200394004;
+  kSenseDataProviderCreateInfoSemiAutoSceneCapturePICO = 1200395001;
+  kSpatialEntitySemiAutoSceneCaptureResultGetInfoPICO = 1200395002;
+  kSpatialEntityComponentGetSemiAutoSceneCaptureResultInfoPICO = 1200395003;
+  kMaxEnum = 2147483647;
+}
+
+enum SpatialEntityComponentTypePICO {
+  SPATIAL_ENTITY_COMPONENT_TYPE_LOCATION_PICO = 0;
+  SPATIAL_ENTITY_COMPONENT_TYPE_SEMANTIC_PICO = 1;
+  SPATIAL_ENTITY_COMPONENT_TYPE_BOUNDING_BOX_2D_PICO = 2;
+  SPATIAL_ENTITY_COMPONENT_TYPE_POLYGON_PICO = 3;
+  SPATIAL_ENTITY_COMPONENT_TYPE_BOUNDING_BOX_3D_PICO = 4;
+  SPATIAL_ENTITY_COMPONENT_TYPE_TRIANGLE_MESH_PICO = 5;
+  SPATIAL_ENTITY_COMPONENT_TYPE_MAX_ENUM_PICO = 2147483647;
+}
+
+enum SemanticLabelPICO {
+  SEMANTIC_LABEL_UNKNOWN_PICO = 0;
+  SEMANTIC_LABEL_FLOOR_PICO = 1;
+  SEMANTIC_LABEL_CEILING_PICO = 2;
+  SEMANTIC_LABEL_WALL_PICO = 3;
+  SEMANTIC_LABEL_DOOR_PICO = 4;
+  SEMANTIC_LABEL_WINDOW_PICO = 5;
+  SEMANTIC_LABEL_OPENING_PICO = 6;
+  SEMANTIC_LABEL_TABLE_PICO = 7;
+  SEMANTIC_LABEL_SOFA_PICO = 8;
+  SEMANTIC_LABEL_CHAIR_PICO = 9;
+  SEMANTIC_LABEL_HUMAN_PICO = 10;
+  SEMANTIC_LABEL_BEAM_PICO = 11;
+  SEMANTIC_LABEL_COLUMN_PICO = 12;
+  SEMANTIC_LABEL_CURTAIN_PICO = 13;
+  SEMANTIC_LABEL_CABINET_PICO = 14;
+  SEMANTIC_LABEL_BED_PICO = 15;
+  SEMANTIC_LABEL_PLANT_PICO = 16;
+  SEMANTIC_LABEL_SCREEN_PICO = 17;
+  SEMANTIC_LABEL_VIRTUAL_WALL_PICO = 18;
+  SEMANTIC_LABEL_REFRIGERATOR_PICO = 19;
+  SEMANTIC_LABEL_WASHING_MACHINE_PICO = 20;
+  SEMANTIC_LABEL_AIR_CONDITIONER_PICO = 21;
+  SEMANTIC_LABEL_LAMP_PICO = 22;
+  SEMANTIC_LABEL_WALL_ART_PICO = 23;
+  SEMANTIC_LABEL_STAIRWAY_PICO = 24;
+  SEMANTIC_LABEL_MAX_ENUM_PICO = 2147483647;
+}
+
+enum SenseDataProviderStatePICO {
+  SENSE_DATA_PROVIDER_STATE_INITIALIZED_PICO = 0;
+  SENSE_DATA_PROVIDER_STATE_RUNNING_PICO = 1;
+  SENSE_DATA_PROVIDER_STATE_STOPPED_PICO = 2;
+  SENSE_DATA_PROVIDER_STATE_MAX_ENUM_PICO = 2147483647;
+}
+
+enum PersistLocationBD {
+  PERSIST_LOCATION_UNSPECIFIED_BD = 0;
+  PERSIST_LOCATION_LOCAL_BD = 1;
+  PERSIST_LOCATION_REMOTE_BD = 2;
+  PERSIST_LOCATION_MAX_ENUM_BD = 2147483647;
+}
+
+message SpaceLocationData {
+  int64 location_flags = 1;
+  ps_rpc.Pose pose = 2;
+}
+
+message Offset2Df {
+  float x = 1;
+  float y = 2;
+}
+
+message Extent2Df {
+  float width = 1;
+  float height = 2;
+}
+
+message Rect2Df {
+  ps_rpc.Offset2Df offset = 1;
+  ps_rpc.Extent2Df extent = 2;
+}
+
+message Vector2f {
+  float x = 1;
+  float y = 2;
+}
+
+message Extent3Df {
+  float width = 1;
+  float height = 2;
+  float depth = 3;
+}
+
+message Boxf {
+  ps_rpc.Pose center = 1;
+  ps_rpc.Extent3Df extents = 2;
+}
+
+message SystemSpatialSensingPropertiesPICO {
+  bool supports_spatial_sensing = 1;
+}
+
+message SpatialEntityComponentGetInfoBaseHeaderPICO {
+  ps_rpc.SpatialStructType type = 1;
+  google.protobuf.Any next = 2;
+  uint64 entity = 3;
+  ps_rpc.SpatialEntityComponentTypePICO component_type = 4;
+}
+
+message SpatialEntityComponentDataBaseHeaderPICO {
+  ps_rpc.SpatialStructType type = 1;
+  google.protobuf.Any next = 2;
+}
+
+message SpatialEntityLocationGetInfoPICO {
+  ps_rpc.SpatialEntityComponentGetInfoBaseHeaderPICO get_info_base_header_pico = 1;
+  uint64 base_space = 2;
+  int64 time = 3;
+}
+
+message SpatialEntityLocationDataPICO {
+  ps_rpc.SpatialEntityComponentDataBaseHeaderPICO data_base_header_pico = 1;
+  ps_rpc.SpaceLocationData location = 2;
+}
+
+message SpatialEntitySemanticGetInfoPICO {
+  ps_rpc.SpatialEntityComponentGetInfoBaseHeaderPICO get_info_base_header_pico = 1;
+}
+
+message SpatialEntitySemanticDataPICO {
+  ps_rpc.SpatialEntityComponentDataBaseHeaderPICO data_base_header_pico = 1;
+  uint32 semantic_capacity_input = 2;
+  uint32 semantic_count_output = 3;
+  repeated ps_rpc.SemanticLabelPICO semantic_labels = 4;
+}
+
+message SpatialEntityBoundingBox2DGetInfoPICO {
+  ps_rpc.SpatialEntityComponentGetInfoBaseHeaderPICO get_info_base_header_pico = 1;
+}
+
+message SpatialEntityBoundingBox2DDataPICO {
+  ps_rpc.SpatialEntityComponentDataBaseHeaderPICO data_base_header_pico = 1;
+  ps_rpc.Rect2Df bounding_box_2D = 2;
+}
+
+message SpatialEntityPolygonGetInfoPICO {
+  ps_rpc.SpatialEntityComponentGetInfoBaseHeaderPICO get_info_base_header_pico = 1;
+  uint64 entity = 2;
+  ps_rpc.SpatialEntityComponentTypePICO component_type = 3;
+}
+
+message SpatialEntityPolygonDataPICO {
+  ps_rpc.SpatialEntityComponentDataBaseHeaderPICO data_base_header_pico = 1;
+  uint32 polygon_capacity_input = 2;
+  uint32 polygon_count_output = 3;
+  repeated ps_rpc.Vector2f polygon_vertices = 4;
+}
+
+message SpatialEntityBoundingBox3DGetInfoPICO {
+  ps_rpc.SpatialEntityComponentGetInfoBaseHeaderPICO get_info_base_header_pico = 1;
+}
+
+message SpatialEntityBoundingBox3DDataPICO {
+  ps_rpc.SpatialEntityComponentDataBaseHeaderPICO data_base_header_pico = 1;
+  ps_rpc.Boxf bounding_box_3D = 2;
+}
+
+message SpatialEntityTriangleMeshGetInfoPICO {
+  ps_rpc.SpatialEntityComponentGetInfoBaseHeaderPICO get_info_base_header_pico = 1;
+}
+
+message SpatialEntityTriangleMeshDataPICO {
+  ps_rpc.SpatialEntityComponentDataBaseHeaderPICO data_base_header_pico = 1;
+  uint32 vertexCapacityInput = 2;
+  uint32 vertexCountOutput = 3;
+  repeated ps_rpc.Vector vertices = 4;
+  uint32 indexCapacityInput = 5;
+  uint32 indexCountOutput = 6;
+  repeated uint32 indices = 7;
+}
+
+message SenseDataProviderCreateInfoBaseHeaderPICO {
+  ps_rpc.SpatialStructType type = 1;
+  google.protobuf.Any next = 2;
+}
+
+message SenseDataProviderStartCompletionPICO {
+  int32 future_result = 1;
+}
+
+message EventDataSenseDataProviderStateChangedPICO {
+  uint64 provider = 1;
+  ps_rpc.SenseDataProviderStatePICO newState = 2;
+}
+
+message SenseDataFilterBaseHeaderPICO {
+  ps_rpc.SpatialStructType type = 1;
+  google.protobuf.Any next = 2;
+}
+
+message SenseDataFilterUuidPICO {
+  ps_rpc.SenseDataFilterBaseHeaderPICO base_header = 1;
+  uint32 uuidCount = 2;
+  repeated bytes uuids = 3;
+}
+
+message SenseDataFilterSemanticPICO {
+  ps_rpc.SenseDataFilterBaseHeaderPICO base_header = 1;
+  uint32 semanticCount = 2;
+  repeated ps_rpc.SemanticLabelPICO semantics = 3;
+}
+
+message SenseDataQueryInfoPICO {
+  oneof filter {
+    ps_rpc.SenseDataFilterUuidPICO uuid_filter = 101;
+    ps_rpc.SenseDataFilterSemanticPICO semantic_filter = 102;
+    uint64 nullptr_filter = 103;
+  }
+}
+
+message SenseDataQueryCompletionPICO {
+  int32 future_result = 1;
+  uint64 snapshot = 2;
+}
+
+message QueriedSenseDataGetInfoPICO {
+  uint64 snapshot = 1;
+}
+
+message SpatialEntityStatePICO {
+  ps_rpc.SpatialStructType type = 1;
+  google.protobuf.Any next = 2;
+  uint64 entity = 3;
+  int64 lastUpdateTime = 4;
+  bytes uuid = 5;
+}
+
+message QueriedSenseDataPICO {
+  uint32 spatialEntityCapacityInput = 1;
+  uint32 spatialEntityCountOutput = 2;
+  repeated ps_rpc.SpatialEntityStatePICO spatialEntities = 3;
+}
+
+message EventDataSenseDataUpdatedPICO {
+  uint64 provider = 1;
+}
+
+message SenseDataProviderStartInfoPICO {
+  uint64 provider = 1;
+}
+
+message SpatialEntityAnchorRetrieveInfoPICO {
+  uint64 entity = 1;
+}
+
+message AnchorLocateInfoPICO {
+  uint64 baseSpace = 1;
+  int64 time = 2;
+}
+
+message FuturePollResultProgressPICO {
+  int32 progress = 1;
+}
+
+message SpatialEventData {
+  oneof data {
+    ps_rpc.EventDataSenseDataProviderStateChangedPICO provider_state_changed = 101;
+    ps_rpc.EventDataSenseDataUpdatedPICO sense_data_updated = 102;
+  }
+}

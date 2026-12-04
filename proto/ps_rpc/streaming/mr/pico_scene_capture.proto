@@ -1,0 +1,17 @@
+syntax = "proto3";
+
+package ps_rpc;
+
+import public "ps_rpc/streaming/mr/pico_spatial_sensing.proto";
+
+message SenseDataProviderCreateInfoSceneCapturePICO {
+  ps_rpc.SenseDataProviderCreateInfoBaseHeaderPICO create_info_base_header_pico = 1001;
+}
+
+message SceneCaptureStartInfoPICO {
+  ps_rpc.SpatialStructType type = 1001;
+}
+
+message SceneCaptureStartCompletionPICO {
+  int32 future_result = 1001;
+}

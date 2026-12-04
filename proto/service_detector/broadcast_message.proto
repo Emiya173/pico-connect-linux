@@ -1,0 +1,9 @@
+syntax = "proto3";
+
+package ps_service;
+
+message BroadcastMessage {
+  string password = 1;
+  string id = 2;
+  uint32 port = 3;
+}

@@ -1,0 +1,691 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use prost::Message;
+use tokio::net::{TcpListener, TcpStream};
+
+use pico_connect_linux::media::encoder::{CaptureSource, EncoderBackend};
+use pico_connect_linux::proto::ps_rpc::package_config::PackageType;
+use pico_connect_linux::proto::ps_rpc::pico_connect::{
+    ApplyConnectPermissionRequest, ApplyConnectPermissionResponse, ChangeConfigEvent,
+    ChangeHalfFrameRateFlagEvent, ConnectToExternalDeviceRequest, ConnectToExternalDeviceResponse,
+    GetSteamVrStateRequest, GetSteamVrStateResponse, InitializeSteamVrDriverRequest,
+    InitializeSteamVrDriverResponse, PchActiveEvent, PchEnableEvent, PicoConnectStateType,
+    SetStreamingSessionParamRequest, StartDisplayDetectRequest, StartDisplayDetectResponse,
+    StartDisplayStreamingRequest, StartDisplayStreamingResponse, StartSteamVrStreamingRequest,
+    StartSteamVrStreamingResponse, SteamVrState, StreamingContentType,
+};
+use pico_connect_linux::proto::ps_rpc::video_codec_config::VideoCodecType;
+use pico_connect_linux::proto::ps_rpc::{
+    AllocateSwitchChannelEvent, ChangeEyeTrackingStateEvent, ChangeFaceTrackingStateEvent,
+    ClockSyncReq, ClockSyncResp, ConnectPeerServiceReq, ConnectPeerServiceResp, ConnectionType,
+    ControllerButtonEvent, ControllerVibrationEvent, DeviceInfo, DevicePose, DevicePoseEvent,
+    DeviceType, EventMessage, EyeGazeData2D, EyeTrackingDataEvent, EyeTrackingDataPico,
+    FacialSimulationDataEvent, KeepAliveReq, KeepAliveResp, Quaternion, ServiceInfo, SideType,
+    Vector,
+};
+use pico_connect_linux::proto::{controller_buttons, event_types, make_event_message};
+use pico_connect_linux::rpc::wire::{
+    RpcMessage, decode_rpc, encode_notify_proto, encode_request_proto, event_cmd, streaming_cmd,
+};
+use pico_connect_linux::runtime::TrackingControlCmd;
+use pico_connect_linux::session::{PeerSession, ServerConfig};
+use pico_connect_linux::transport::CHANNEL_RPC_MAIN;
+use pico_connect_linux::transport::tcp::spawn_tcp_transport;
+use pico_connect_linux::vr::face_tracking::FaceTrackingMode;
+use pico_connect_linux::vr::session::{VrFrameSource, VrTrackingHub};
+
+#[tokio::test]
+async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let vr_hub = VrTrackingHub::new();
+    let server_hub = Arc::clone(&vr_hub);
+    let (haptic_tx, haptic_rx) = tokio::sync::broadcast::channel::<ControllerVibrationEvent>(16);
+    let (ctrl_tx, ctrl_rx) = tokio::sync::broadcast::channel::<TrackingControlCmd>(16);
+
+    // Spawn server session
+    tokio::spawn(async move {
+        let (stream, peer) = listener.accept().await.unwrap();
+        let (sender, rx) = spawn_tcp_transport(stream, peer);
+        let cfg = ServerConfig {
+            service_id: "test-pc-svc".into(),
+            device_id: "test-pc-dev".into(),
+            device_name: "Linux-Test-PC".into(),
+            device_os_type: "Windows".into(),
+            codec: VideoCodecType::KH265,
+            encoder_backend: EncoderBackend::Software,
+            capture_source: CaptureSource::TestPattern,
+            desktop_fps: 30,
+            desktop_bitrate_kbps: 10_000,
+            vr_width: 640,
+            vr_height: 640,
+            vr_fps: 72,
+            vr_bitrate_kbps: 500_000, // 500 Mbps (aligned up to 600 Mbps HEVC / 1000 Mbps AVC)
+            bit_depth_10: true,
+            asw_enabled: false,
+            super_resolution: true,
+            sharpen_rate: 80,
+            gamma: 1.1,
+            color_mode: "vivid".into(),
+            pch_enabled: true,
+            package_type: PackageType::KDynamicExtension,
+            vr_frame_source: VrFrameSource::TestScene,
+            enable_face_tracking: true,
+            face_tracking_mode: FaceTrackingMode::HybridFaceAndLips,
+            enable_eye_tracking: true,
+            enable_hand_tracking: false,
+            osc_enabled: false,
+            ..ServerConfig::default()
+        };
+        let session = PeerSession::with_runtime(
+            cfg,
+            sender,
+            server_hub,
+            None,
+            Some(haptic_rx),
+            Some(ctrl_rx),
+            None,
+        );
+        session.run(rx, false).await;
+    });
+
+    // Connect simulated PICO XR headset
+    let client_stream = TcpStream::connect(addr).await.unwrap();
+    let (hmd_tx, mut hmd_rx) = spawn_tcp_transport(client_stream, addr);
+
+    // 1. Channel 0: ConnectPeerServiceReq
+    let conn_req = ConnectPeerServiceReq {
+        device_info: Some(DeviceInfo {
+            device_id: "pico4-ultra-01".into(),
+            device_name: "PICO 4 Ultra".into(),
+            device_os_type: "Android".into(),
+            device_version: "5.12.0".into(),
+        }),
+        service_info: Some(ServiceInfo {
+            service_id: "hmd-svc".into(),
+            service_name: "PICO HMD".into(),
+            service_version: "2.5.6.7".into(),
+            service_type: 0,
+        }),
+        connection_id: "conn-1".into(),
+        telemetry_trace_id: "trace-1".into(),
+    };
+    hmd_tx
+        .send(
+            CHANNEL_RPC_MAIN,
+            encode_request_proto(streaming_cmd::CONNECT_PEER_SERVICE, 1, &conn_req),
+        )
+        .await
+        .unwrap();
+
+    // Expect ConnectPeerServiceResp + AllocateSwitchChannelEvent on Channel 0
+    let mut switch_channel = None;
+    let mut got_connect_resp = false;
+    for _ in 0..2 {
+        let pkt = tokio::time::timeout(Duration::from_secs(3), hmd_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pkt.channel, CHANNEL_RPC_MAIN);
+        match decode_rpc(pkt.payload).unwrap() {
+            RpcMessage::Response(resp) => {
+                assert_eq!(resp.request_id, 1);
+                let cr = ConnectPeerServiceResp::decode(resp.body.as_slice()).unwrap();
+                assert_eq!(cr.result.unwrap().result_code, 0);
+                assert_eq!(cr.device_info.unwrap().device_name, "Linux-Test-PC");
+                got_connect_resp = true;
+            }
+            RpcMessage::Notify { cmd_id, body } => {
+                assert_eq!(cmd_id, streaming_cmd::PROCESS_SERVICE_NOTIFY);
+                let em = EventMessage::decode(body.as_ref()).unwrap();
+                assert_eq!(
+                    String::from_utf8_lossy(&em.event_type),
+                    event_types::ALLOCATE_SWITCH_CHANNEL
+                );
+                let alloc = AllocateSwitchChannelEvent::decode(em.contents.as_slice()).unwrap();
+                assert_eq!(alloc.switch_type, "PICOConnect");
+                switch_channel = Some(alloc.channel_id as u8);
+            }
+            other => panic!("unexpected msg: {other:?}"),
+        }
+    }
+    assert!(got_connect_resp);
+    let sw_ch = switch_channel.expect("switch channel allocated");
+
+    // 2. Channel 0: KeepAlive + ClockSync
+    hmd_tx
+        .send(
+            CHANNEL_RPC_MAIN,
+            encode_request_proto(
+                streaming_cmd::KEEP_ALIVE,
+                2,
+                &KeepAliveReq {
+                    timestamp: 123456,
+                    service_id: "hmd-svc".into(),
+                    connection_id: "conn-1".into(),
+                    service_version: "2.5.6.7".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let pkt = hmd_rx.recv().await.unwrap();
+    let RpcMessage::Response(resp) = decode_rpc(pkt.payload).unwrap() else {
+        panic!("expected KeepAliveResp");
+    };
+    let ka = KeepAliveResp::decode(resp.body.as_slice()).unwrap();
+    assert_eq!(ka.timestamp, 123456);
+
+    hmd_tx
+        .send(
+            CHANNEL_RPC_MAIN,
+            encode_request_proto(
+                streaming_cmd::CLOCK_SYNC,
+                3,
+                &ClockSyncReq {
+                    sequence: 7,
+                    t1_us: 999_000,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let pkt = hmd_rx.recv().await.unwrap();
+    let RpcMessage::Response(resp) = decode_rpc(pkt.payload).unwrap() else {
+        panic!("expected ClockSyncResp");
+    };
+    let cs = ClockSyncResp::decode(resp.body.as_slice()).unwrap();
+    assert_eq!(cs.sequence, 7);
+    assert_eq!(cs.t1_us, 999_000);
+    assert!(cs.t2_us > 0 && cs.t3_us >= cs.t2_us);
+
+    // 3. Switch channel: ApplyConnectPermission + ConnectToExternalDevice
+    let perm_em = make_event_message(
+        event_types::APPLY_CONNECT_PERMISSION_REQ,
+        &ApplyConnectPermissionRequest {
+            device_info: None,
+            connection_type: ConnectionType::KConnectionTcp as i32,
+            token: String::new(),
+        },
+    );
+    hmd_tx
+        .send(
+            sw_ch,
+            encode_request_proto(event_cmd::REQUEST_EVENT, 10, &perm_em),
+        )
+        .await
+        .unwrap();
+    let pkt = hmd_rx.recv().await.unwrap();
+    assert_eq!(pkt.channel, sw_ch);
+    let RpcMessage::Response(resp) = decode_rpc(pkt.payload).unwrap() else {
+        panic!("expected ApplyConnectPermissionResponse");
+    };
+    let em = EventMessage::decode(resp.body.as_slice()).unwrap();
+    let pr = ApplyConnectPermissionResponse::decode(em.contents.as_slice()).unwrap();
+    assert_eq!(pr.result.unwrap().result_code, 0);
+
+    let conn_ext_em = make_event_message(
+        event_types::CONNECT_TO_EXTERNAL_DEVICE_REQ,
+        &ConnectToExternalDeviceRequest::default(),
+    );
+    hmd_tx
+        .send(
+            sw_ch,
+            encode_request_proto(event_cmd::REQUEST_EVENT, 11, &conn_ext_em),
+        )
+        .await
+        .unwrap();
+    let pkt = hmd_rx.recv().await.unwrap();
+    let RpcMessage::Response(resp) = decode_rpc(pkt.payload).unwrap() else {
+        panic!("expected ConnectToExternalDeviceResponse");
+    };
+    let em = EventMessage::decode(resp.body.as_slice()).unwrap();
+    let cer = ConnectToExternalDeviceResponse::decode(em.contents.as_slice()).unwrap();
+    assert_eq!(
+        cer.state_type,
+        PicoConnectStateType::KPicoConnectStateConnected as i32
+    );
+    // Verify official nested config_json keys (superResolution, bitDepth, sharpenRate, 500M bitrate, PCH)
+    let cfg_json: serde_json::Value = serde_json::from_str(&cer.config_json_str).unwrap();
+    assert_eq!(cfg_json["game"]["codec"], "hevc");
+    assert_eq!(cfg_json["game"]["bitDepth"], 10);
+    assert_eq!(cfg_json["game"]["superResolution"], true);
+    assert_eq!(cfg_json["game"]["sharpenRate"], 80);
+    assert_eq!(cfg_json["game"]["bitrate"]["ultra"], 500);
+    assert_eq!(cfg_json["general"]["autoKmReverseControl"], true);
+    assert_eq!(cfg_json["lab"]["faceTrackingMode"], 3);
+
+    // 4. Desktop Streaming: StartDisplayDetect + StartDisplayStreaming
+    let det_em = make_event_message(
+        event_types::START_DISPLAY_DETECT_REQ,
+        &StartDisplayDetectRequest {
+            request_id: "det-1".into(),
+        },
+    );
+    hmd_tx
+        .send(
+            sw_ch,
+            encode_request_proto(event_cmd::REQUEST_EVENT, 12, &det_em),
+        )
+        .await
+        .unwrap();
+    let pkt = hmd_rx.recv().await.unwrap();
+    let RpcMessage::Response(resp) = decode_rpc(pkt.payload).unwrap() else {
+        panic!("expected StartDisplayDetectResponse");
+    };
+    let em = EventMessage::decode(resp.body.as_slice()).unwrap();
+    let dr = StartDisplayDetectResponse::decode(em.contents.as_slice()).unwrap();
+    assert!(!dr.display_infos.is_empty());
+
+    let start_desk_em = make_event_message(
+        event_types::START_DISPLAY_STREAMING_REQ,
+        &StartDisplayStreamingRequest {
+            request_id: "desk-1".into(),
+            streaming_params: Vec::new(),
+        },
+    );
+    hmd_tx
+        .send(
+            sw_ch,
+            encode_request_proto(event_cmd::REQUEST_EVENT, 13, &start_desk_em),
+        )
+        .await
+        .unwrap();
+
+    // Expect SetStreamingSessionParamRequest (desktop) + StartDisplayStreamingResponse
+    let mut got_desktop_param = false;
+    let mut got_desktop_resp = false;
+    let desk_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(got_desktop_param && got_desktop_resp) {
+        let rem = desk_deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for desktop SetStreamingSessionParamRequest + response");
+        let pkt = tokio::time::timeout(rem, hmd_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if pkt.channel != sw_ch {
+            continue;
+        }
+        match decode_rpc(pkt.payload).unwrap() {
+            RpcMessage::Request(req) => {
+                let em = EventMessage::decode(req.body.as_slice()).unwrap();
+                if String::from_utf8_lossy(&em.event_type)
+                    == event_types::SET_STREAMING_SESSION_PARAM_REQ
+                {
+                    let sp = SetStreamingSessionParamRequest::decode(em.contents.as_slice()).unwrap();
+                    assert_eq!(
+                        sp.content_type,
+                        StreamingContentType::KStreamingContentDesktop as i32
+                    );
+                    let param = sp.session_param.unwrap();
+                    assert_eq!(param.video_streams.len(), 1);
+                    assert_eq!(param.audio_streams.len(), 2);
+                    got_desktop_param = true;
+                }
+            }
+            RpcMessage::Response(resp) if resp.request_id == 13 => {
+                let em = EventMessage::decode(resp.body.as_slice()).unwrap();
+                let r = StartDisplayStreamingResponse::decode(em.contents.as_slice()).unwrap();
+                assert_eq!(r.result.unwrap().result_code, 0);
+                got_desktop_resp = true;
+            }
+            _ => {}
+        }
+    }
+
+    // 5. VR Streaming: GetSteamVRState + InitializeSteamVRDriver + StartSteamVRStreaming
+    let st_em = make_event_message(
+        event_types::GET_STEAMVR_STATE_REQ,
+        &GetSteamVrStateRequest {
+            request_id: "vr-state".into(),
+        },
+    );
+    hmd_tx
+        .send(
+            sw_ch,
+            encode_request_proto(event_cmd::REQUEST_EVENT, 14, &st_em),
+        )
+        .await
+        .unwrap();
+    loop {
+        let pkt = hmd_rx.recv().await.unwrap();
+        if pkt.channel == sw_ch {
+            if let RpcMessage::Response(resp) = decode_rpc(pkt.payload).unwrap() {
+                if resp.request_id == 14 {
+                    let em = EventMessage::decode(resp.body.as_slice()).unwrap();
+                    let sr = GetSteamVrStateResponse::decode(em.contents.as_slice()).unwrap();
+                    assert_eq!(sr.state, SteamVrState::KSteamVrStateConnected as i32);
+                    break;
+                }
+            }
+        }
+    }
+
+    let init_vr_em = make_event_message(
+        event_types::INITIALIZE_STEAMVR_DRIVER_REQ,
+        &InitializeSteamVrDriverRequest {
+            request_id: "vr-init".into(),
+            hmd_device_info: None,
+            width: 1280,
+            height: 1280,
+            frame_rate: 90,
+            half_frame_rate_flag: false,
+        },
+    );
+    hmd_tx
+        .send(
+            sw_ch,
+            encode_request_proto(event_cmd::REQUEST_EVENT, 15, &init_vr_em),
+        )
+        .await
+        .unwrap();
+    loop {
+        let pkt = hmd_rx.recv().await.unwrap();
+        if pkt.channel == sw_ch {
+            if let RpcMessage::Response(resp) = decode_rpc(pkt.payload).unwrap() {
+                if resp.request_id == 15 {
+                    let em = EventMessage::decode(resp.body.as_slice()).unwrap();
+                    let ir = InitializeSteamVrDriverResponse::decode(em.contents.as_slice()).unwrap();
+                    assert_eq!(ir.width, 1280);
+                    assert_eq!(ir.frame_rate, 90);
+                    break;
+                }
+            }
+        }
+    }
+
+    let start_vr_em = make_event_message(
+        event_types::START_STEAMVR_STREAMING_REQ,
+        &StartSteamVrStreamingRequest {
+            request_id: "vr-start".into(),
+        },
+    );
+    hmd_tx
+        .send(
+            sw_ch,
+            encode_request_proto(event_cmd::REQUEST_EVENT, 16, &start_vr_em),
+        )
+        .await
+        .unwrap();
+
+    let mut vr_event_channel = None;
+    let mut got_vr_resp = false;
+    let vr_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(vr_event_channel.is_some() && got_vr_resp) {
+        let rem = vr_deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for VR SetStreamingSessionParamRequest + response");
+        let pkt = tokio::time::timeout(rem, hmd_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if pkt.channel != sw_ch {
+            continue;
+        }
+        match decode_rpc(pkt.payload).unwrap() {
+            RpcMessage::Request(req) => {
+                let em = EventMessage::decode(req.body.as_slice()).unwrap();
+                if String::from_utf8_lossy(&em.event_type)
+                    == event_types::SET_STREAMING_SESSION_PARAM_REQ
+                {
+                    let sp = SetStreamingSessionParamRequest::decode(em.contents.as_slice()).unwrap();
+                    assert_eq!(
+                        sp.content_type,
+                        StreamingContentType::KStreamingContentSteamVrApp as i32
+                    );
+                    let param = sp.session_param.unwrap();
+                    assert_eq!(param.video_streams.len(), 2);
+                    assert_eq!(param.video_streams[0].description, b"left_eye");
+                    assert_eq!(param.video_streams[1].description, b"right_eye");
+                    assert_eq!(param.event_streams.len(), 1);
+                    vr_event_channel = Some(
+                        param.event_streams[0]
+                            .connection_config
+                            .as_ref()
+                            .unwrap()
+                            .channel as u8,
+                    );
+                }
+            }
+            RpcMessage::Response(resp) if resp.request_id == 16 => {
+                let em = EventMessage::decode(resp.body.as_slice()).unwrap();
+                let r = StartSteamVrStreamingResponse::decode(em.contents.as_slice()).unwrap();
+                assert_eq!(r.result.unwrap().result_code, 0);
+                got_vr_resp = true;
+            }
+            _ => {}
+        }
+    }
+
+    // 6. Send live 6DoF HMD pose + controller buttons over VR EventStream channel
+    let ev_ch = vr_event_channel.unwrap();
+    let pose_ev = make_event_message(
+        event_types::DEVICE_POSE,
+        &DevicePoseEvent {
+            pose_arr: vec![DevicePose {
+                device_type: DeviceType::KDeviceTypeHead as i32,
+                hand_side: None,
+                active: true,
+                timestamp_ns: 42_000_000,
+                position: Some(Vector {
+                    x: 0.25,
+                    y: 1.65,
+                    z: -0.4,
+                }),
+                rotation: Some(Quaternion {
+                    x: 0.0,
+                    y: 0.7071,
+                    z: 0.0,
+                    w: 0.7071,
+                }),
+                linear: None,
+                angular: None,
+                location_flags: 0x0F,
+            }],
+            timestamp_ns: 42_000_000,
+        },
+    );
+    hmd_tx
+        .send(ev_ch, encode_notify_proto(event_cmd::NOTIFY_EVENT, &pose_ev))
+        .await
+        .unwrap();
+
+    let btn_ev = make_event_message(
+        event_types::CONTROLLER_BUTTON,
+        &ControllerButtonEvent {
+            timestamp_ms: 1000,
+            hand_side: SideType::KSideRight as i32,
+            active: true,
+            state: controller_buttons::AX_CLICK | controller_buttons::TRIGGER_CLICK,
+            joystick_x: 0.5,
+            joystick_y: -0.25,
+            trigger_value: 0.95,
+            grip_value: 0.1,
+        },
+    );
+    hmd_tx
+        .send(ev_ch, encode_notify_proto(event_cmd::NOTIFY_EVENT, &btn_ev))
+        .await
+        .unwrap();
+
+    // 7. Send PICO Face Tracking (52 blendshapes) & Eye Tracking data over VR EventStream
+    let mut weights = vec![0.0f32; 52];
+    weights[7] = 0.82; // JawOpen
+    weights[19] = 0.65; // MouthSmileLeft
+    let face_ev = make_event_message(
+        event_types::FACIAL_SIMULATION_DATA,
+        &FacialSimulationDataEvent {
+            timestamp_ns: 43_000_000,
+            is_active: true,
+            upper_face_data_valid: true,
+            lower_face_data_valid: true,
+            face_expression_weight: weights,
+            lip_expression_data: vec![0.3; 20],
+        },
+    );
+    hmd_tx
+        .send(ev_ch, encode_notify_proto(event_cmd::NOTIFY_EVENT, &face_ev))
+        .await
+        .unwrap();
+
+    let eye_ev = make_event_message(
+        event_types::EYE_TRACKING_DATA,
+        &EyeTrackingDataEvent {
+            timestamp_ns: 44_000_000,
+            et_khr_available: false,
+            et_khr: None,
+            et_pico_available: true,
+            et_pico: Some(EyeTrackingDataPico {
+                left_eye_openness: 0.75,
+                right_eye_openness: 0.80,
+                left_eye_gaze_vector: Some(Vector {
+                    x: 0.1,
+                    y: 0.0,
+                    z: -0.995,
+                }),
+                right_eye_gaze_vector: Some(Vector {
+                    x: 0.1,
+                    y: 0.0,
+                    z: -0.995,
+                }),
+                ..Default::default()
+            }),
+            gaze_data: Some(EyeGazeData2D {
+                left_eye_gaze_x: 0.42,
+                left_eye_gaze_y: 0.58,
+                right_eye_gaze_x: 0.44,
+                right_eye_gaze_y: 0.57,
+            }),
+        },
+    );
+    hmd_tx
+        .send(ev_ch, encode_notify_proto(event_cmd::NOTIFY_EVENT, &eye_ev))
+        .await
+        .unwrap();
+
+    // 8. Trigger live SSW (half frame rate), ChangeConfigEvent, PCH enable/active, and haptics
+    ctrl_tx
+        .send(TrackingControlCmd::SetHalfFrameRate(true))
+        .unwrap();
+    ctrl_tx
+        .send(TrackingControlCmd::PushConfigJson(
+            r#"{"game":{"superResolution":true,"asw":true}}"#.into(),
+        ))
+        .unwrap();
+    ctrl_tx
+        .send(TrackingControlCmd::SetPchEnabled(true))
+        .unwrap();
+    ctrl_tx
+        .send(TrackingControlCmd::SetPchActive {
+            active: true,
+            show_cursor: true,
+        })
+        .unwrap();
+    haptic_tx
+        .send(ControllerVibrationEvent {
+            side_type: SideType::KSideRight as i32,
+            amplitude: 0.85,
+            duration: 0.2,
+            frequency: 160.0,
+        })
+        .unwrap();
+
+    let mut got_ft_enable = false;
+    let mut got_et_enable = false;
+    let mut got_haptic = false;
+    let mut got_asw = false;
+    let mut got_cfg_change = false;
+    let mut got_pch_enable = false;
+    let mut got_pch_active = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !(got_ft_enable
+        && got_et_enable
+        && got_haptic
+        && got_asw
+        && got_cfg_change
+        && got_pch_enable
+        && got_pch_active)
+        && tokio::time::Instant::now() < deadline
+    {
+        if let Ok(Some(pkt)) = tokio::time::timeout(Duration::from_millis(200), hmd_rx.recv()).await
+        {
+            if pkt.channel != ev_ch && pkt.channel != sw_ch {
+                continue;
+            }
+            if let Ok(RpcMessage::Notify { body, .. }) = decode_rpc(pkt.payload) {
+                if let Ok(em) = EventMessage::decode(body.as_ref()) {
+                    match String::from_utf8_lossy(&em.event_type).as_ref() {
+                        event_types::CHANGE_FACE_TRACKING_STATE => {
+                            let ev =
+                                ChangeFaceTrackingStateEvent::decode(em.contents.as_slice()).unwrap();
+                            assert!(ev.enable_flag);
+                            assert_eq!(ev.facial_simulation_mode, 3);
+                            got_ft_enable = true;
+                        }
+                        event_types::CHANGE_EYE_TRACKING_STATE => {
+                            let ev =
+                                ChangeEyeTrackingStateEvent::decode(em.contents.as_slice()).unwrap();
+                            assert!(ev.enable_flag);
+                            got_et_enable = true;
+                        }
+                        event_types::CONTROLLER_VIBRATION => {
+                            let ev =
+                                ControllerVibrationEvent::decode(em.contents.as_slice()).unwrap();
+                            assert_eq!(ev.side_type, SideType::KSideRight as i32);
+                            assert!((ev.amplitude - 0.85).abs() < 1e-4);
+                            got_haptic = true;
+                        }
+                        event_types::CHANGE_HALF_FRAME_RATE_FLAG => {
+                            let ev =
+                                ChangeHalfFrameRateFlagEvent::decode(em.contents.as_slice()).unwrap();
+                            assert!(ev.half_frame_rate_flag);
+                            got_asw = true;
+                        }
+                        event_types::CHANGE_CONFIG => {
+                            let ev = ChangeConfigEvent::decode(em.contents.as_slice()).unwrap();
+                            assert!(ev.contents.contains("superResolution"));
+                            got_cfg_change = true;
+                        }
+                        event_types::PCH_ENABLE => {
+                            let ev = PchEnableEvent::decode(em.contents.as_slice()).unwrap();
+                            assert!(ev.enable);
+                            got_pch_enable = true;
+                        }
+                        event_types::PCH_ACTIVE => {
+                            let ev = PchActiveEvent::decode(em.contents.as_slice()).unwrap();
+                            assert!(ev.active && ev.show_cursor);
+                            got_pch_active = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    assert!(got_ft_enable, "expected ChangeFaceTrackingStateEvent");
+    assert!(got_et_enable, "expected ChangeEyeTrackingStateEvent");
+    assert!(got_haptic, "expected ControllerVibrationEvent");
+    assert!(got_asw, "expected ChangeHalfFrameRateFlagEvent");
+    assert!(got_cfg_change, "expected ChangeConfigEvent");
+    assert!(got_pch_enable, "expected PCHEnableEvent");
+    assert!(got_pch_active, "expected PCHActiveEvent");
+
+    // Verify VrTrackingHub state updated for 6DoF, buttons, face & eye tracking
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let snap = vr_hub.snapshot();
+    assert!(snap.hmd.active);
+    assert!((snap.hmd.position[1] - 1.65).abs() < 1e-4);
+    assert!((snap.hmd.orientation[1] - 0.7071).abs() < 1e-3);
+    assert_eq!(
+        snap.right_controller.state_bitmask,
+        controller_buttons::AX_CLICK | controller_buttons::TRIGGER_CLICK
+    );
+    assert!((snap.right_controller.trigger - 0.95).abs() < 1e-4);
+    assert!(snap.face.active);
+    assert!((snap.face.weight(7) - 0.82).abs() < 1e-4);
+    assert!((snap.face.weight(19) - 0.65).abs() < 1e-4);
+    assert!(snap.eye.active);
+    assert!((snap.eye.left_openness - 0.75).abs() < 1e-4);
+    assert!((snap.eye.left_gaze_2d[0] - 0.42).abs() < 1e-4);
+}

@@ -1,0 +1,11 @@
+syntax = "proto3";
+
+package ps_rpc;
+
+import public "ps_rpc/common.proto";
+import public "ps_rpc/streaming/common.proto";
+import public "ps_rpc/streaming/body_tracking.proto";
+import public "ps_rpc/streaming/motion_tracking.proto";
+import public "ps_rpc/streaming/eye_tracking.proto";
+import public "ps_rpc/streaming/face_tracking.proto";
+import public "ps_rpc/streaming/hand_tracking.proto";

@@ -1,0 +1,41 @@
+syntax = "proto3";
+
+package ps_rpc.pdc;
+
+import public "ps_rpc/common.proto";
+import public "ps_rpc/pdc/hub_service.proto";
+
+enum HMDDeviceStateType {
+  kHMDDeviceStateUndef = 0;
+  kHMDDeviceStateConnected = 1;
+  kHMDDeviceStateDisconnected = 2;
+}
+
+message SelectDeviceEvent {
+  ps_rpc.ConnectionType connection_type = 1;
+  bytes device_id = 2;
+}
+
+message UpdateHMDStateEvent {
+  ps_rpc.pdc.HMDDeviceStateType state_type = 1;
+  bytes device_id = 2;
+  bytes device_name = 3;
+  bytes device_version = 4;
+  ps_rpc.ConnectionType connection_type = 5;
+  bytes description = 6;
+}
+
+message UpdateStreamingStateEvent {
+  bool started_flag = 1;
+  string session_id = 101;
+}
+
+message StartStreaming {
+  int32 width = 201;
+  int32 height = 202;
+  int32 frame_rate = 203;
+}
+
+message StopStreaming {
+  string session_id = 101;
+}

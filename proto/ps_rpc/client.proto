@@ -1,0 +1,41 @@
+syntax = "proto3";
+
+package ps_rpc;
+
+import public "ps_rpc/common.proto";
+
+message ConnectToServiceReq {
+  bytes service_id = 1;
+  bytes client_id = 2;
+  bytes client_name = 3;
+  bytes client_version = 4;
+  bytes client_description = 5;
+}
+
+message ConnectToServiceResp {
+  ps_rpc.Result result = 1;
+  bytes client_id = 2;
+  bytes service_id = 3;
+  bytes service_version = 4;
+}
+
+message DisconnectFromServiceReq {
+  int32 reason_code = 1;
+  bytes client_id = 2;
+}
+
+message DisconnectFromServiceResp {
+  ps_rpc.Result result = 1;
+  bytes client_id = 2;
+}
+
+message DisconnectClientReq {
+  bytes reason = 1;
+  bytes service_id = 2;
+  bytes client_id = 3;
+}
+
+message DisconnectClientResp {
+  bytes service_id = 1;
+  bytes client_id = 2;
+}

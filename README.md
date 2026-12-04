@@ -1,0 +1,120 @@
+# pico-connect-linux
+
+**English** | [简体中文](README_ZH.md)
+
+An open-source Linux (NixOS-friendly) reimplementation of **PICO Connect v20.6.7.8** featuring the full streaming server protocol, native SteamVR Linux Direct-Mode capture driver, built-in **VRCFaceTracking (VRCFT)** Unified Expressions v2 engine, native Wayland/KDE seamless mouse/keyboard crossing (PCH) & virtual displays, and a bilingual (Zh/En) `eframe`/`egui` control panel.
+
+Based on protocol analysis of the official `PICOConnect-v20.6.7.8` desktop clients, covering:
+
+- **Multiplexed Transport**: TCP + pure-Rust (`nusb`) USB Bulk (all 30 PICO VID/PID pairs), 10-byte packet framing (`[0x4A, 0xA4]` + CRC16), priority control/video queues, and 17-byte reconnect handshake
+- **LAN Discovery**: UDP broadcast (`61375` / `61537` / `61735`, key `PicoStreamingServiceDiscoveryBroadcast000`) + mDNS (`_picoxrss2._tcp.local.`)
+- **Complete RPC Stack**: All 26 `.proto` definitions compiled via `prost`, handling Channel 0 (`StreamingServer`), Switch channel (`PICOConnect` / `EventServer`), KeepAlive, and NTP-style `ClockSync`
+- **Streaming Quality Alignment (v20.6.7.8)**:
+  - Codecs: **H.264 / AVC** (up to **1000 Mbps**), **H.265 / HEVC** (up to **600 Mbps**, optional **10-bit**), and **AV1** (up to **600 Mbps**)
+  - Hardware encoders: NVIDIA **NVENC**, **VA-API**, and automatic CPU software fallback (`libx264` / `libx265` / `libsvtav1`)
+  - 8 official VR per-eye resolution presets (`Smooth 1440²` → `Legend+ 3456²`), live hot-apply **SSW / ASW** frame interpolation, **Super Resolution**, **Sharpening**, **Gamma**, **Color Mode**, **Auto Bitrate**, **Frame Buffer**, and **Performance Panel**
+- **Desktop Streaming, Virtual Displays & Seamless PCH**:
+  - Multi-monitor detection & **bidirectional** layout synchronization (`kscreen-doctor` on KDE Wayland / `xrandr` on X11)
+  - Native KDE Plasma 6 Wayland **Virtual Displays** via `org.freedesktop.portal.ScreenCast` (`SourceType::Virtual`), piped directly into the unified PipeWire → NVENC/VA-API encoder
+  - Native Wayland/KDE **Edge-Crossing Mouse & Keyboard Sharing (PCH)** via `org.freedesktop.portal.InputCapture` v2 + `reis` (EIS) — slide your physical mouse off the monitor edge directly into the PICO headset (slide back or press `ScrollLock` to return)
+  - `/dev/uinput` virtual input injection + PipeWire 48 kHz bidirectional audio (isolated virtual `PICO_Headset_Mic` sink to prevent acoustic feedback)
+- **SteamVR Linux Native Direct-Mode Driver** (`steamvr-driver/driver_pico_linux.so`):
+  - Uses OpenVR 2.x Linux Direct-Mode APIs (`IVRDriverDirectModeComponent_009` + `IVRIPCResourceManagerClient_003` + `VK_KHR_external_memory_fd` + `VkMemoryDedicatedAllocateInfo`) with automatic `VkCmdBlitImage` RGBA8 resolve for HDR (`R16G16B16A16_SFLOAT`), UV bounds, and SBS textures
+  - Zero global Vulkan layer injection required — works seamlessly across NixOS Steam `bwrap` / `uu-netns` sandboxes and NVIDIA RTX GPUs (legacy `libpico_vulkan_layer.so` also included as an optional fallback)
+  - Streams 6DoF HMD + dual controller poses, inputs, FOV/IPD/refresh rate to `vrserver`, and forwards haptics (`ControllerVibrationEvent`) back to the headset
+- **Built-in VRCFaceTracking (VRCFT) + Eye Tracking**:
+  - Controls PICO headset face tracking (Mode 1: 52 IR face / Mode 2: 20 audio lips / Mode 3: 72 hybrid / Mode 4: visemes), eye tracking (with 2D gaze foveation metadata), and hand tracking
+  - **VRCFT Standalone Mode (default)**: directly replaces external VRCFaceTracking by emitting complete **Unified Expressions v2** (`/avatar/parameters/FT/v2/...`) + native VRChat eye tracking (`/tracking/eye/...`) + **OSCQuery HTTP/mDNS** (`_oscjson._tcp.local.`) discovery
+  - Also supports **External VRCFT PICO UDP Bridge** (`127.0.0.1:29763`) and **Dual** output modes
+- **Bilingual Control Panel (`pico-connect-gui`)**: Dark-themed `eframe`/`egui` GUI with live **English / Chinese** UI switching and English runtime/tracing logs
+
+---
+
+## Does It Require a PICO Account Login?
+
+**No!**
+
+The LAN and USB connection handshake (`ConnectPeerService` → `ApplyConnectPermissionRequest` → `ConnectToExternalDeviceRequest`) runs completely locally without cloud authentication tokens.
+
+> **Note**: Keep **"Private Access (same account only)"** disabled in the headset's PICO Connect settings so it can discover and connect to your Linux host without logging in.
+
+---
+
+## Quick Start (NixOS / Linux)
+
+### 1. Build the SteamVR Linux Direct-Mode Driver
+
+```bash
+cd ~/Projects/pico-connect-linux
+nix-shell -p gcc openvr vulkan-headers --run "./steamvr-driver/build.sh"
+```
+
+Build outputs:
+- `steamvr-driver/build/driver_pico_linux.so` (primary OpenVR Direct-Mode driver)
+- `steamvr-driver/build/libpico_vulkan_layer.so` (optional legacy fallback Vulkan layer)
+
+### 2. Launch the Control Panel (`pico-connect-gui`)
+
+```bash
+nix develop -c cargo run --release --bin pico-connect-gui
+```
+
+Open the **SteamVR & Logs** tab and click **"Install & Register SteamVR Driver (Direct Mode)"**:
+- Installs the driver into `~/.local/share/pico-connect-linux/driver/`
+- Safely appends to `~/.config/openvr/openvrpaths.vrpath` (**preserves existing external drivers and creates an automatic `.pico-backup`**)
+- Open **PICO Connect** on your headset and select your Linux host for Desktop or SteamVR streaming
+
+### 3. Or Run the Headless CLI Server (`pico-connect-linux`)
+
+```bash
+# Install and register the SteamVR Direct-Mode driver
+./target/release/pico-connect-linux --install-steamvr
+
+# Start server (face tracking Mode 3 + eye tracking + built-in VRCFT OSC 127.0.0.1:9000)
+./target/release/pico-connect-linux \
+  --name "My-NixOS-PC" \
+  --codec h265 \
+  --encoder nvenc \
+  --vr-width 2160 --vr-height 2160 --vr-fps 90 --vr-bitrate 150000
+
+# Unregister SteamVR driver
+./target/release/pico-connect-linux --unregister-steamvr
+```
+
+### 4. Run Tests
+
+```bash
+cargo test
+```
+
+---
+
+## Project Structure
+
+```text
+pico-connect-linux/
+├── flake.nix                         # Nix devShell (Rust, protoc, gcc, openvr, vulkan, Wayland/X11, CJK fonts)
+├── proto/                            # 26 protocol .proto definitions (PICO Connect v20.6.7.8)
+├── steamvr-driver/
+│   ├── driver_pico_linux.cpp         # OpenVR driver + Linux Direct Mode (IVRDriverDirectModeComponent_009)
+│   ├── vk_capture_layer.cpp          # Optional legacy Vulkan Implicit Layer fallback
+│   └── build.sh                      # Driver build script
+├── src/
+│   ├── bin/gui.rs                    # pico-connect-gui (bilingual Zh/En eframe/egui control panel)
+│   ├── main.rs                       # pico-connect-linux CLI
+│   ├── runtime.rs                    # Shared CLI/GUI server runtime controller
+│   ├── session.rs                    # Full protocol state machine (Desktop/VR/Face/Eye/PCH/Haptics)
+│   ├── transport/                    # TCP & USB Bulk multiplexed transport
+│   ├── discovery/                    # UDP broadcast & mDNS peer discovery
+│   ├── rpc/                          # Wire RPC codec
+│   ├── media/                        # Dynamic/DynamicExtension framing, NVENC/VA-API/SW encoder, PipeWire audio
+│   ├── desktop/                      # Display detection/sync, PipeWire/X11 capture, virtual display, Wayland PCH, uinput
+│   └── vr/                           # SteamVR bridge, SHM stereo reader, built-in VRCFT UE v2 + OSCQuery
+└── tests/protocol_e2e.rs             # End-to-end Desktop + VR + Face/Eye/PCH protocol test
+```
+
+---
+
+## License
+
+This project is licensed under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)** — see [LICENSE](LICENSE) for details.

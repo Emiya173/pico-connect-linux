@@ -1,0 +1,9 @@
+/target
+/steamvr-driver/build
+/result
+/result-*
+.direnv/
+*.swp
+*.swo
+*~
+.DS_Store

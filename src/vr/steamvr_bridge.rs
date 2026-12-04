@@ -1,0 +1,416 @@
+//! SteamVR Linux OpenVR Driver (`driver_pico_linux.so`) & ALVR-style Vulkan Capture Layer
+//! (`libpico_vulkan_layer.so`) IPC bridge.
+//!
+//! Uses `$HOME/.local/share/pico-connect-linux/` so both NixOS host processes and Steam's
+//! bubblewrap FHS / `uu-netns` sandbox share the exact same path sockets and shared memory files:
+//! - `vr-bridge.sock`: binary datagram/framed Unix path socket for 6DoF poses, controller inputs,
+//!   FOV/IPD -> `vrserver`, and haptic vibrations <- `vrserver`.
+//! - `vr-frames.shm`: mmap shared memory triple-buffer written by `libpico_vulkan_layer.so`
+//!   inside `vrcompositor` and read by our NVENC encoder!
+
+use std::fs::OpenOptions;
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixListener;
+use tokio::sync::{broadcast, mpsc, watch};
+use tracing::{debug, info, warn};
+
+use crate::proto::ps_rpc::{ControllerVibrationEvent, SideType};
+use crate::vr::session::VrTrackingHub;
+
+pub const BRIDGE_MAGIC: u32 = 0x5049_434F; // "PICO"
+pub const SHM_MAGIC: u32 = 0x5056_4B46; // "PVKF" (PICO Vulkan Frame)
+pub const SHM_MAX_W: usize = 5120;
+pub const SHM_MAX_H: usize = 2560;
+/// 40 MiB max single RGBA frame slot (supports up to 2x 2560x2048 side-by-side)
+pub const SHM_SLOT_CAPACITY: usize = 42 * 1024 * 1024;
+pub const SHM_HEADER_SIZE: usize = 128;
+pub const SHM_TOTAL_SIZE: usize = SHM_HEADER_SIZE + SHM_SLOT_CAPACITY;
+
+/// Shared data directory accessible from both NixOS host and SteamVR's bubblewrap container.
+pub fn pico_data_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    let dir = PathBuf::from(home).join(".local/share/pico-connect-linux");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn bridge_socket_path() -> PathBuf {
+    pico_data_dir().join("vr-bridge.sock")
+}
+
+pub fn shm_frame_path() -> PathBuf {
+    pico_data_dir().join("vr-frames.shm")
+}
+
+/// Binary tracking packet sent from Rust server -> C++ `driver_pico_linux.so` over `vr-bridge.sock`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BridgeTrackingPacket {
+    pub magic: u32,
+    pub version: u32,
+    pub timestamp_ns: i64,
+    // HMD pose
+    pub hmd_active: u32,
+    pub hmd_pos: [f32; 3],
+    pub hmd_rot: [f32; 4], // x, y, z, w
+    pub hmd_lin_vel: [f32; 3],
+    pub hmd_ang_vel: [f32; 3],
+    // Display & optics
+    pub ipd: f32,
+    pub refresh_rate: f32,
+    pub left_fov: [f32; 4],  // left, right, up, down (tan or rad)
+    pub right_fov: [f32; 4], // left, right, up, down
+    // Left controller
+    pub left_active: u32,
+    pub left_pos: [f32; 3],
+    pub left_rot: [f32; 4],
+    pub left_lin_vel: [f32; 3],
+    pub left_ang_vel: [f32; 3],
+    pub left_buttons: u32,
+    pub left_joy_x: f32,
+    pub left_joy_y: f32,
+    pub left_trigger: f32,
+    pub left_grip: f32,
+    // Right controller
+    pub right_active: u32,
+    pub right_pos: [f32; 3],
+    pub right_rot: [f32; 4],
+    pub right_lin_vel: [f32; 3],
+    pub right_ang_vel: [f32; 3],
+    pub right_buttons: u32,
+    pub right_joy_x: f32,
+    pub right_joy_y: f32,
+    pub right_trigger: f32,
+    pub right_grip: f32,
+}
+
+/// Binary haptic feedback packet sent from C++ `driver_pico_linux.so` -> Rust server.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BridgeHapticPacket {
+    pub magic: u32,
+    pub side: u32, // 1 = Left, 2 = Right
+    pub amplitude: f32,
+    pub duration: f32,
+    pub frequency: f32,
+}
+
+/// Shared memory header at offset 0 of `vr-frames.shm` (128 bytes, matches `vk_capture_layer.cpp`).
+#[repr(C)]
+pub struct ShmFrameHeader {
+    pub magic: u32,
+    pub version: u32,
+    pub seq: AtomicU64, // Even = stable, Odd = writer in progress (seqlock)
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub format: u32, // 1 = RGBA8, 2 = BGRA8
+    pub timestamp_ns: i64,
+    pub _reserved: [u8; 88],
+}
+
+/// Spawn the binary Unix socket bridge server talking to `driver_pico_linux.so` inside `vrserver`.
+pub fn spawn_steamvr_driver_bridge(
+    hub: Arc<VrTrackingHub>,
+    haptic_tx: broadcast::Sender<ControllerVibrationEvent>,
+    driver_connected_tx: watch::Sender<bool>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let sock_path = bridge_socket_path();
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = match UnixListener::bind(&sock_path) {
+            Ok(l) => l,
+            Err(e) => {
+                warn!(path = %sock_path.display(), "failed to bind SteamVR driver bridge socket: {e}");
+                return;
+            }
+        };
+        let bound_id = std::fs::metadata(&sock_path)
+            .ok()
+            .map(|m| (m.dev(), m.ino()));
+        info!(path = %sock_path.display(), "SteamVR OpenVR driver bridge socket listening");
+
+        let conn_gen = Arc::new(AtomicU64::new(0));
+
+        loop {
+            tokio::select! {
+                res = stop_rx.changed() => {
+                    if res.is_err() || *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                accept_res = listener.accept() => {
+                    match accept_res {
+                        Ok((stream, _)) => {
+                            let my_gen = conn_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                            info!(gen = my_gen, "SteamVR driver_pico_linux.so connected!");
+                            let _ = driver_connected_tx.send(true);
+                            let hub_c = Arc::clone(&hub);
+                            let hap_c = haptic_tx.clone();
+                            let conn_tx = driver_connected_tx.clone();
+                            let gen_c = Arc::clone(&conn_gen);
+                            let mut conn_stop = stop_rx.clone();
+
+                            tokio::spawn(async move {
+                                let (mut reader, mut writer) = stream.into_split();
+                                // Reader task: receive haptic vibration commands from SteamVR
+                                let h_reader = tokio::spawn(async move {
+                                    let mut buf = [0u8; std::mem::size_of::<BridgeHapticPacket>()];
+                                    while reader.read_exact(&mut buf).await.is_ok() {
+                                        let pkt: BridgeHapticPacket =
+                                            unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const _) };
+                                        if pkt.magic == BRIDGE_MAGIC {
+                                            let side = if pkt.side == 1 {
+                                                SideType::KSideLeft
+                                            } else {
+                                                SideType::KSideRight
+                                            };
+                                            let _ = hap_c.send(ControllerVibrationEvent {
+                                                side_type: side as i32,
+                                                amplitude: pkt.amplitude,
+                                                duration: pkt.duration,
+                                                frequency: pkt.frequency,
+                                            });
+                                        }
+                                    }
+                                });
+
+                                // Writer task: push 6DoF poses + buttons to SteamVR at ~120 Hz
+                                let mut tick = tokio::time::interval(Duration::from_micros(8333));
+                                loop {
+                                    tokio::select! {
+                                        res = conn_stop.changed() => {
+                                            if res.is_err() || *conn_stop.borrow() {
+                                                break;
+                                            }
+                                        }
+                                        _ = tick.tick() => {
+                                            let snap = hub_c.snapshot();
+                                            let pkt = BridgeTrackingPacket {
+                                                magic: BRIDGE_MAGIC,
+                                                version: 1,
+                                                timestamp_ns: snap.hmd.timestamp_ns,
+                                                hmd_active: u32::from(snap.hmd.active),
+                                                hmd_pos: snap.hmd.position,
+                                                hmd_rot: snap.hmd.orientation,
+                                                hmd_lin_vel: snap.hmd.linear_velocity,
+                                                hmd_ang_vel: snap.hmd.angular_velocity,
+                                                ipd: snap.ipd,
+                                                refresh_rate: snap.refresh_rate.clamp(60.0, 144.0),
+                                                left_fov: [
+                                                    snap.left_fov.left,
+                                                    snap.left_fov.right,
+                                                    snap.left_fov.up,
+                                                    snap.left_fov.down,
+                                                ],
+                                                right_fov: [
+                                                    snap.right_fov.left,
+                                                    snap.right_fov.right,
+                                                    snap.right_fov.up,
+                                                    snap.right_fov.down,
+                                                ],
+                                                left_active: u32::from(snap.left_controller_pose.active),
+                                                left_pos: snap.left_controller_pose.position,
+                                                left_rot: snap.left_controller_pose.orientation,
+                                                left_lin_vel: snap.left_controller_pose.linear_velocity,
+                                                left_ang_vel: snap.left_controller_pose.angular_velocity,
+                                                left_buttons: snap.left_controller.state_bitmask,
+                                                left_joy_x: snap.left_controller.joystick_x,
+                                                left_joy_y: snap.left_controller.joystick_y,
+                                                left_trigger: snap.left_controller.trigger,
+                                                left_grip: snap.left_controller.grip,
+                                                right_active: u32::from(snap.right_controller_pose.active),
+                                                right_pos: snap.right_controller_pose.position,
+                                                right_rot: snap.right_controller_pose.orientation,
+                                                right_lin_vel: snap.right_controller_pose.linear_velocity,
+                                                right_ang_vel: snap.right_controller_pose.angular_velocity,
+                                                right_buttons: snap.right_controller.state_bitmask,
+                                                right_joy_x: snap.right_controller.joystick_x,
+                                                right_joy_y: snap.right_controller.joystick_y,
+                                                right_trigger: snap.right_controller.trigger,
+                                                right_grip: snap.right_controller.grip,
+                                            };
+                                            let bytes = unsafe {
+                                                std::slice::from_raw_parts(
+                                                    (&pkt as *const BridgeTrackingPacket) as *const u8,
+                                                    std::mem::size_of::<BridgeTrackingPacket>(),
+                                                )
+                                            };
+                                            if writer.write_all(bytes).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                h_reader.abort();
+                                if gen_c.load(Ordering::Acquire) == my_gen {
+                                    let _ = conn_tx.send(false);
+                                }
+                                info!(gen = my_gen, "SteamVR driver_pico_linux.so disconnected");
+                            });
+                        }
+                        Err(e) => {
+                            debug!("SteamVR bridge accept error: {e}");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = driver_connected_tx.send(false);
+        if let Some(id) = bound_id {
+            if std::fs::metadata(&sock_path)
+                .ok()
+                .map(|m| (m.dev(), m.ino()))
+                == Some(id)
+            {
+                let _ = std::fs::remove_file(&sock_path);
+            }
+        }
+        debug!("SteamVR driver bridge stopped");
+    });
+}
+
+/// Memory-mapped reader for Vulkan captured SteamVR stereo frames (`vr-frames.shm`).
+pub struct SteamVrShmReader {
+    ptr: *mut u8,
+    len: usize,
+    last_seq: u64,
+}
+
+unsafe impl Send for SteamVrShmReader {}
+
+impl SteamVrShmReader {
+    pub fn open_or_create() -> anyhow::Result<Self> {
+        let path = shm_frame_path();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        file.set_len(SHM_TOTAL_SIZE as u64)?;
+        use std::os::fd::AsRawFd;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                SHM_TOTAL_SIZE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(Self {
+            ptr: ptr as *mut u8,
+            len: SHM_TOTAL_SIZE,
+            last_seq: 0,
+        })
+    }
+
+    /// Try to read a newly presented stereo side-by-side frame from `vrcompositor`,
+    /// splitting and scaling it into `(left_rgb24, right_rgb24)` of size `dst_w x dst_h`.
+    pub fn try_read_stereo_rgb(
+        &mut self,
+        dst_w: usize,
+        dst_h: usize,
+    ) -> Option<(Vec<u8>, Vec<u8>, i64)> {
+        if dst_w == 0 || dst_h == 0 {
+            return None;
+        }
+        let hdr_ptr = self.ptr as *const ShmFrameHeader;
+        let magic = unsafe { std::ptr::read_volatile(&(*hdr_ptr).magic) };
+        if magic != SHM_MAGIC {
+            return None;
+        }
+        let hdr = unsafe { &*hdr_ptr };
+        let seq1 = hdr.seq.load(Ordering::Acquire);
+        if seq1 == 0 || (seq1 & 1) == 1 || seq1 == self.last_seq {
+            return None;
+        }
+        let src_w = unsafe { std::ptr::read_volatile(&(*hdr_ptr).width) } as usize;
+        let src_h = unsafe { std::ptr::read_volatile(&(*hdr_ptr).height) } as usize;
+        let stride = unsafe { std::ptr::read_volatile(&(*hdr_ptr).stride) } as usize;
+        let format = unsafe { std::ptr::read_volatile(&(*hdr_ptr).format) };
+        let ts = unsafe { std::ptr::read_volatile(&(*hdr_ptr).timestamp_ns) };
+        let is_bgra = format == 2;
+
+        if src_w < 4
+            || src_h < 4
+            || stride < src_w.saturating_mul(4)
+            || stride.checked_mul(src_h).map(|n| n > SHM_SLOT_CAPACITY).unwrap_or(true)
+        {
+            return None;
+        }
+
+        let pixels = unsafe {
+            std::slice::from_raw_parts(self.ptr.add(SHM_HEADER_SIZE), stride * src_h)
+        };
+        let eye_src_w = src_w / 2;
+        let mut left = vec![0u8; dst_w * dst_h * 3];
+        let mut right = vec![0u8; dst_w * dst_h * 3];
+
+        for dy in 0..dst_h {
+            let sy = (dy * src_h) / dst_h;
+            let row = &pixels[sy * stride..sy * stride + src_w * 4];
+            let l_row_off = dy * dst_w * 3;
+            let r_row_off = dy * dst_w * 3;
+            for dx in 0..dst_w {
+                let sx_l = (dx * eye_src_w) / dst_w;
+                let sx_r = eye_src_w + sx_l;
+                let pl = sx_l * 4;
+                let pr = sx_r * 4;
+                let dl = l_row_off + dx * 3;
+                let dr = r_row_off + dx * 3;
+                if is_bgra {
+                    left[dl] = row[pl + 2];
+                    left[dl + 1] = row[pl + 1];
+                    left[dl + 2] = row[pl];
+                    right[dr] = row[pr + 2];
+                    right[dr + 1] = row[pr + 1];
+                    right[dr + 2] = row[pr];
+                } else {
+                    left[dl] = row[pl];
+                    left[dl + 1] = row[pl + 1];
+                    left[dl + 2] = row[pl + 2];
+                    right[dr] = row[pr];
+                    right[dr + 1] = row[pr + 1];
+                    right[dr + 2] = row[pr + 2];
+                }
+            }
+        }
+
+        std::sync::atomic::fence(Ordering::Acquire);
+        let seq2 = hdr.seq.load(Ordering::Acquire);
+        if seq1 != seq2 {
+            return None; // Writer updated mid-copy, retry next tick
+        }
+        self.last_seq = seq1;
+        Some((left, right, ts))
+    }
+}
+
+impl Drop for SteamVrShmReader {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.ptr as *mut libc::c_void, self.len);
+        }
+    }
+}
+
+/// Helper channel type for pushing SteamVR stereo frames into the two eye encoders.
+pub struct StereoFrameChannels {
+    pub left_tx: mpsc::Sender<Vec<u8>>,
+    pub right_tx: mpsc::Sender<Vec<u8>>,
+}

@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+package ps_rpc;
+
+import public "ps_rpc/streaming/mr/pico_spatial_sensing.proto";
+
+enum SpatialMeshLodPICO {
+  SPATIAL_MESH_LOD_COARSE_PICO = 0;
+  SPATIAL_MESH_LOD_MEDIUM_PICO = 1;
+  SPATIAL_MESH_LOD_FINE_PICO = 2;
+  SPATIAL_MESH_LOD_MAX_ENUM_PICO = 2147483647;
+}
+
+message SenseDataProviderCreateInfoSpatialMeshPICO {
+  ps_rpc.SenseDataProviderCreateInfoBaseHeaderPICO create_info_base_header_pico = 1;
+  int64 config_flags = 2;
+  ps_rpc.SpatialMeshLodPICO lod = 3;
+}

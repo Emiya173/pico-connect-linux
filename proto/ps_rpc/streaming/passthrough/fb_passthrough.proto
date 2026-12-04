@@ -1,0 +1,144 @@
+syntax = "proto3";
+
+package ps_rpc;
+
+import public "ps_rpc/common.proto";
+import public "ps_rpc/streaming/common.proto";
+
+enum PassthroughStructType {
+  kPassthroughStructTypeUnKnown = 0;
+  kTriangleMeshCreateInfoFB = 1000117001;
+  kSystemPassthroughPropertiesFB = 1000118000;
+  kPassthroughCreateInfoFB = 1000118001;
+  kPassthroughLayerCreateInfoFB = 1000118002;
+  kCompositionLayerPassthroughFB = 1000118003;
+  kGeometryInstanceCreateInfoFB = 1000118004;
+  kGeometryInstanceTransformFB = 1000118005;
+  kSystemPassthroughProperties2FB = 1000118006;
+  kPassthroughStyleFB = 1000118020;
+  kPassthroughColorMapMonoToRgbaFB = 1000118021;
+  kPassthroughColorMapMonoToMonoFB = 1000118022;
+  kPassthroughBrightnessContrastSaturationFB = 1000118023;
+  kEventDataPassthroughStateChangedFB = 1000118030;
+  kPassthroughStylePICO = 1000303020;
+}
+
+enum PassthroughFlagsFB {
+  kPassthroughFlagsFBUnKnown = 0;
+  KPassthroughIsRunningAtCreationBitFB = 1;
+  KPassthroughLayerDepthBitFB = 2;
+}
+
+enum PassthroughLayerPurposeFB {
+  kPassthroughLayerPurposeUnknownFB = 0;
+  kPassthroughLayerPurposeReconstructionFB = 1;
+  kPassthroughLayerPurposeProjectedFB = 2;
+  kPassthroughLayerPurposeTrackedKeyboardHandsFB = 1000203001;
+  kPassthroughLayerPurposeTrackedKeyboardMaskedHandsFB = 1000203002;
+  kPassthroughLayerPurposeMaxEnumFB = 2147483647;
+}
+
+enum PassthroughTypePICO {
+  kPassthroughTypeContrastPICO = 0;
+  kPassthroughTypeSaturationPICO = 1;
+  kPassthroughTypeBrightnessPICO = 2;
+  kPassthroughTypeColortempPICO = 3;
+  kPassthroughTypeLutPICO = 4;
+  kPassthroughTypeMaxEnumPICO = 2147483647;
+}
+
+message PassthroughCreateInfoFB {
+  ps_rpc.PassthroughFlagsFB flags = 1001;
+}
+
+message CreatePassthroughFB {
+  ps_rpc.PassthroughCreateInfoFB create_info = 1;
+  uint64 passthrough = 2;
+}
+
+message PassthroughStartFB {
+  uint64 passthrough = 1;
+}
+
+message DestroyPassthroughFB {
+  uint64 passthrough = 1;
+}
+
+message PassthroughPauseFB {
+  uint64 passthrough = 1;
+}
+
+message PassthroughLayerCreateInfoFB {
+  uint64 passthrough = 1001;
+  ps_rpc.PassthroughFlagsFB flags = 1002;
+  ps_rpc.PassthroughLayerPurposeFB purpose = 1003;
+}
+
+message CreatePassthroughLayerFB {
+  ps_rpc.PassthroughLayerCreateInfoFB create_info = 1001;
+  uint64 passthrough_layer = 1;
+}
+
+message DestroyPassthroughLayerFB {
+  uint64 passthrough_layer = 1;
+}
+
+message PassthroughLayerPauseFB {
+  uint64 passthrough_layer = 1;
+}
+
+message PassthroughLayerResumeFB {
+  uint64 passthrough_layer = 1;
+}
+
+message PassthroughColorMapMonoToRgbaFB {
+  repeated ps_rpc.Color texture_color_map = 1001;
+}
+
+message PassthroughBrightnessContrastSaturationFB {
+  float brightness = 1;
+  float contrast = 2;
+  float saturation = 3;
+}
+
+message PassthroughColorMapMonoToMonoFB {
+  repeated uint32 texture_color_map = 1001;
+}
+
+message PassthroughStyleFB {
+  float textureOpacityFactor = 1;
+  ps_rpc.Color edgeColor = 2;
+  oneof next_point {
+    uint64 null_ptr = 1001;
+    ps_rpc.PassthroughBrightnessContrastSaturationFB bright_contrast_saturation = 1002;
+    ps_rpc.PassthroughColorMapMonoToRgbaFB mono_to_rgb = 1003;
+    ps_rpc.PassthroughColorMapMonoToMonoFB mono_to_mono = 1004;
+  }
+}
+
+message PassthroughStylePICO {
+  ps_rpc.PassthroughTypePICO type = 1;
+  float value = 2;
+  float duration = 3;
+  bytes lutData = 4;
+  int32 width = 5;
+  int32 height = 6;
+  int32 row = 7;
+  int32 col = 8;
+}
+
+message PassthroughLayerSetStyleFB {
+  uint64 passthrough_layer = 1001;
+  ps_rpc.PassthroughStyleFB style = 1002;
+}
+
+message PassthroughLayerSetStylePICO {
+  uint64 passthrough_layer = 1001;
+  ps_rpc.PassthroughStylePICO style = 1002;
+}
+
+message CompositionLayerPassthroughFB {
+  int64 flags = 1;
+  int64 space = 2;
+  uint64 passthrough_layer = 3;
+}

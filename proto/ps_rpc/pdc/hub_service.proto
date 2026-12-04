@@ -1,0 +1,38 @@
+syntax = "proto3";
+
+package ps_rpc.pdc;
+
+enum HubServiceStateType {
+  kHubServiceStateUndef = 0;
+  kHubServiceStateLaunching = 1;
+  kHubServiceStateReady = 2;
+  kHubServiceStateFinished = 3;
+  kHubServiceStateError = 4;
+}
+
+message StartHubService {
+  int64 timestamp = 101;
+}
+
+message StopHubService {
+  int64 timestamp = 101;
+}
+
+message UpdateHubServiceStateEvent {
+  ps_rpc.pdc.HubServiceStateType state_type = 1;
+  bytes description = 2;
+}
+
+message RequestMetricsDataEvent {
+  int64 timestamp = 1;
+}
+
+message MetricsDataEvent {
+  int64 timestamp = 1;
+  bytes data = 2;
+}
+
+message DynamicCommandEvent {
+  int64 timestamp = 1;
+  bytes command_msg = 2;
+}

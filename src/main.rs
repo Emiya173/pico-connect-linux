@@ -1,0 +1,342 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+
+use clap::{Parser, ValueEnum};
+use tracing::info;
+use uuid::Uuid;
+
+use pico_connect_linux::media::encoder::{CaptureSource, EncoderBackend};
+use pico_connect_linux::proto::ps_rpc::package_config::PackageType;
+use pico_connect_linux::proto::ps_rpc::video_codec_config::VideoCodecType;
+use pico_connect_linux::runtime::{RuntimeState, start_server_runtime};
+use pico_connect_linux::session::ServerConfig;
+use pico_connect_linux::vr::face_tracking::{FaceTrackingMode, VrcftOutputMode};
+use pico_connect_linux::vr::session::{VrFrameSource, VrTrackingHub};
+use pico_connect_linux::vr::steamvr_install::{
+    inspect_steamvr_status, install_and_register_steamvr, unregister_steamvr,
+};
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CodecArg {
+    H264,
+    H265,
+    Av1,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum EncoderArg {
+    Auto,
+    Nvenc,
+    Vaapi,
+    Software,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CaptureArg {
+    Auto,
+    X11,
+    Pipewire,
+    Test,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum PackageArg {
+    DynamicExtension,
+    Dynamic,
+    Raw,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum VrSourceArg {
+    Auto,
+    Steamvr,
+    Test,
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "pico-connect-linux",
+    about = "Linux PICO Connect (v20.6.7) Desktop, SteamVR Direct-Mode & Face Tracking protocol server"
+)]
+struct Args {
+    /// Device name shown inside PICO Connect on the headset
+    #[arg(long, default_value = "Linux-PICO-Host")]
+    name: String,
+
+    /// Advertised OS type ("Windows" unlocks BOTH Desktop & VR modes on PICO headsets)
+    #[arg(long, default_value = "Windows")]
+    os_type: String,
+
+    /// TCP service port to bind (0 = OS ephemeral port, advertised via UDP broadcast + mDNS)
+    #[arg(long, default_value_t = 0)]
+    port: u16,
+
+    /// Video codec
+    #[arg(long, value_enum, default_value_t = CodecArg::H264)]
+    codec: CodecArg,
+
+    /// Hardware/software encoder backend
+    #[arg(long, value_enum, default_value_t = EncoderArg::Auto)]
+    encoder: EncoderArg,
+
+    /// Desktop capture backend
+    #[arg(long, value_enum, default_value_t = CaptureArg::Auto)]
+    capture: CaptureArg,
+
+    /// Video packetization mode
+    #[arg(long, value_enum, default_value_t = PackageArg::DynamicExtension)]
+    package: PackageArg,
+
+    /// Desktop target FPS
+    #[arg(long, default_value_t = 60)]
+    desktop_fps: u32,
+
+    /// Desktop target bitrate (kbps)
+    #[arg(long, default_value_t = 25_000)]
+    desktop_bitrate: u32,
+
+    /// VR per-eye width
+    #[arg(long, default_value_t = 1920)]
+    vr_width: u32,
+
+    /// VR per-eye height
+    #[arg(long, default_value_t = 1920)]
+    vr_height: u32,
+
+    /// VR target FPS (72 / 90 / 120)
+    #[arg(long, default_value_t = 90)]
+    vr_fps: u32,
+
+    /// VR total bitrate across both eyes in kbps (H.264 up to 1,000,000; H.265/AV1 up to 600,000)
+    #[arg(long, default_value_t = 150_000)]
+    vr_bitrate: u32,
+
+    /// Enable 10-bit HEVC encoding (effective when --codec h265)
+    #[arg(long)]
+    bit_depth_10: bool,
+
+    /// Enable SSW / ASW half-frame-rate interpolation on headset
+    #[arg(long)]
+    asw: bool,
+
+    /// Enable headset-side Super Resolution
+    #[arg(long)]
+    super_resolution: bool,
+
+    /// VR sharpening intensity (0..100, official default 75)
+    #[arg(long, default_value_t = 75)]
+    sharpen_rate: u32,
+
+    /// Desktop sharpening intensity (0..100, official default 0)
+    #[arg(long, default_value_t = 0)]
+    desktop_sharpen: u32,
+
+    /// Display gamma (0.5..1.5, official default 1.0)
+    #[arg(long, default_value_t = 1.0)]
+    gamma: f32,
+
+    /// Color mode (default, vivid, bright, natural)
+    #[arg(long, default_value = "default")]
+    color_mode: String,
+
+    /// Enable dynamic auto bitrate
+    #[arg(long)]
+    auto_bitrate: bool,
+
+    /// Disable frame buffering
+    #[arg(long)]
+    no_frame_buffer: bool,
+
+    /// Show headset performance overlay panel
+    #[arg(long)]
+    performance_panel: bool,
+
+    /// Disable PC-to-HMD reverse keyboard/mouse sharing (PCH)
+    #[arg(long)]
+    no_pch: bool,
+
+    /// VR frame source (auto = SteamVR Direct-Mode / Vulkan SHM with 6DoF test scene fallback)
+    #[arg(long, value_enum, default_value_t = VrSourceArg::Auto)]
+    vr_source: VrSourceArg,
+
+    /// Disable PICO Face Tracking
+    #[arg(long)]
+    no_face_tracking: bool,
+
+    /// PICO Face Tracking mode (1=Face52, 2=Lips20, 3=Hybrid72, 4=Face+Visemes)
+    #[arg(long, default_value_t = 3)]
+    face_mode: i32,
+
+    /// Disable PICO Eye Tracking
+    #[arg(long)]
+    no_eye_tracking: bool,
+
+    /// Enable PICO Hand Tracking
+    #[arg(long)]
+    hand_tracking: bool,
+
+    /// VRChat OSC UDP target for face & eye tracking
+    #[arg(long, default_value = "127.0.0.1:9000")]
+    osc_target: SocketAddr,
+
+    /// Disable VRChat OSC forwarding
+    #[arg(long)]
+    no_osc: bool,
+
+    /// Disable automatic USB bulk watcher
+    #[arg(long)]
+    no_usb: bool,
+
+    /// Manually connect to a PICO headset TCP address (e.g. 192.168.1.42:54321)
+    #[arg(long)]
+    connect: Option<SocketAddr>,
+
+    /// Path for the local Unix socket streaming 6DoF + Face/Eye tracking JSON lines
+    #[arg(long)]
+    vr_ipc_socket: Option<PathBuf>,
+
+    /// Install & register SteamVR Linux OpenVR driver and exit
+    #[arg(long)]
+    install_steamvr: bool,
+
+    /// Also install optional legacy Vulkan implicit capture layer when used with --install-steamvr
+    #[arg(long)]
+    with_vk_layer: bool,
+
+    /// Unregister SteamVR Linux OpenVR driver and exit
+    #[arg(long)]
+    unregister_steamvr: bool,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "pico_connect_linux=info".into()),
+        )
+        .init();
+
+    let args = Args::parse();
+
+    if args.install_steamvr {
+        let msg = install_and_register_steamvr(args.with_vk_layer)?;
+        println!("{msg}");
+        let st = inspect_steamvr_status();
+        println!("Driver dir: {}", st.driver_dir.display());
+        println!("Registered: {}", st.driver_registered);
+        return Ok(());
+    }
+    if args.unregister_steamvr {
+        let msg = unregister_steamvr()?;
+        println!("{msg}");
+        return Ok(());
+    }
+
+    let face_mode = match args.face_mode {
+        1 => FaceTrackingMode::FaceOnly,
+        2 => FaceTrackingMode::LipsOnly,
+        4 => FaceTrackingMode::FaceAndVisemes,
+        _ => FaceTrackingMode::HybridFaceAndLips,
+    };
+
+    let cfg = ServerConfig {
+        service_id: format!("pico-linux-{}", &Uuid::new_v4().to_string()[..8]),
+        device_id: Uuid::new_v4().to_string(),
+        device_name: args.name,
+        device_os_type: args.os_type,
+        codec: match args.codec {
+            CodecArg::H264 => VideoCodecType::KH264,
+            CodecArg::H265 => VideoCodecType::KH265,
+            CodecArg::Av1 => VideoCodecType::KAv1,
+        },
+        encoder_backend: match args.encoder {
+            EncoderArg::Auto => EncoderBackend::Auto,
+            EncoderArg::Nvenc => EncoderBackend::Nvenc,
+            EncoderArg::Vaapi => EncoderBackend::Vaapi,
+            EncoderArg::Software => EncoderBackend::Software,
+        },
+        capture_source: match args.capture {
+            CaptureArg::Auto => CaptureSource::Auto,
+            CaptureArg::X11 => CaptureSource::X11,
+            CaptureArg::Pipewire => CaptureSource::PipeWire,
+            CaptureArg::Test => CaptureSource::TestPattern,
+        },
+        desktop_fps: args.desktop_fps,
+        desktop_bitrate_kbps: args.desktop_bitrate,
+        vr_width: args.vr_width,
+        vr_height: args.vr_height,
+        vr_fps: args.vr_fps,
+        vr_bitrate_kbps: args.vr_bitrate,
+        vr_resolution_preset: match args.vr_width {
+            0..=1500 => "smooth",
+            1501..=1750 => "sd",
+            1751..=2000 => "hd",
+            2001..=2300 => "ultra",
+            2301..=2650 => "uhd",
+            2651..=2900 => "uhdplus",
+            2901..=3300 => "legend",
+            _ => "legendplus",
+        }
+        .to_string(),
+        bit_depth_10: args.bit_depth_10,
+        asw_enabled: args.asw,
+        super_resolution: args.super_resolution,
+        sharpen_rate: args.sharpen_rate.min(100),
+        desktop_sharpen_rate: args.desktop_sharpen.min(100),
+        gamma: args.gamma.clamp(0.5, 1.5),
+        color_mode: args.color_mode,
+        auto_bitrate: args.auto_bitrate,
+        frame_buffer: !args.no_frame_buffer,
+        performance_panel: args.performance_panel,
+        pch_enabled: !args.no_pch,
+        sync_layout_to_os: false,
+        package_type: match args.package {
+            PackageArg::DynamicExtension => PackageType::KDynamicExtension,
+            PackageArg::Dynamic => PackageType::KDynamic,
+            PackageArg::Raw => PackageType::KRaw,
+        },
+        vr_frame_source: match args.vr_source {
+            VrSourceArg::Auto => VrFrameSource::Auto,
+            VrSourceArg::Steamvr => VrFrameSource::SteamVrOnly,
+            VrSourceArg::Test => VrFrameSource::TestScene,
+        },
+        enable_face_tracking: !args.no_face_tracking,
+        face_tracking_mode: face_mode,
+        vrcft_output_mode: VrcftOutputMode::VrcftStandalone,
+        enable_eye_tracking: !args.no_eye_tracking,
+        enable_hand_tracking: args.hand_tracking,
+        osc_enabled: !args.no_osc,
+        osc_target: args.osc_target,
+    };
+
+    let ipc_path = args.vr_ipc_socket.unwrap_or_else(|| {
+        std::env::var("XDG_RUNTIME_DIR")
+            .map(|d| PathBuf::from(d).join("pico-connect-vr.sock"))
+            .unwrap_or_else(|_| PathBuf::from("/tmp/pico-connect-vr.sock"))
+    });
+
+    let vr_hub = VrTrackingHub::new();
+    let status = Arc::new(RwLock::new(RuntimeState::default()));
+
+    let handle = start_server_runtime(
+        cfg,
+        args.port,
+        !args.no_usb,
+        Some(ipc_path),
+        true,
+        vr_hub,
+        status,
+    )
+    .await?;
+
+    if let Some(addr) = args.connect {
+        handle.connect_peer(addr);
+    }
+
+    tokio::signal::ctrl_c().await?;
+    info!("shutting down pico-connect-linux");
+    handle.stop();
+    Ok(())
+}

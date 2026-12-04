@@ -1,0 +1,9 @@
+syntax = "proto3";
+
+package ps_rpc;
+
+message EventMessage {
+  int32 event_id = 1;
+  bytes event_type = 2;
+  bytes contents = 3;
+}

@@ -1,0 +1,277 @@
+//! SteamVR OpenVR Driver & Vulkan Capture Layer installer/manager for Linux (NixOS-friendly).
+//!
+//! Manages:
+//! - `~/.local/share/pico-connect-linux/driver/` (`driver.vrdrivermanifest`, `driver_pico_linux.so`,
+//!   `resources/input/pico_controller_profile.json`, `resources/settings/default.vrsettings`)
+//! - `~/.config/openvr/openvrpaths.vrpath` (`external_drivers` registration with automatic backup)
+//! - `~/.local/share/vulkan/implicit_layer.d/VkLayer_pico_connect.json` (ALVR-style Vulkan capture layer)
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result};
+use tracing::info;
+
+use super::steamvr_bridge::pico_data_dir;
+
+#[derive(Debug, Clone, Default)]
+pub struct SteamVrStatus {
+    pub vrserver_running: bool,
+    pub driver_installed: bool,
+    pub driver_registered: bool,
+    pub vk_layer_installed: bool,
+    pub driver_dir: PathBuf,
+    pub vk_layer_json: PathBuf,
+}
+
+fn home_dir() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()))
+}
+
+pub fn openvr_paths_file() -> PathBuf {
+    home_dir().join(".config/openvr/openvrpaths.vrpath")
+}
+
+pub fn installed_driver_dir() -> PathBuf {
+    pico_data_dir().join("driver")
+}
+
+pub fn installed_vk_layer_so() -> PathBuf {
+    pico_data_dir().join("libpico_vulkan_layer.so")
+}
+
+pub fn installed_vk_layer_json() -> PathBuf {
+    home_dir().join(".local/share/vulkan/implicit_layer.d/VkLayer_pico_connect.json")
+}
+
+/// Locate pre-built C++ driver `.so` next to current executable or in `./steamvr-driver/build/`.
+pub fn find_built_so(filename: &str) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(filename));
+            candidates.push(dir.join("../steamvr-driver/build").join(filename));
+            candidates.push(dir.join("../../steamvr-driver/build").join(filename));
+        }
+    }
+    candidates.push(PathBuf::from("steamvr-driver/build").join(filename));
+    candidates.push(pico_data_dir().join(filename));
+    candidates.into_iter().find(|p| p.exists())
+}
+
+pub fn inspect_steamvr_status() -> SteamVrStatus {
+    let vrserver_running = Command::new("pgrep")
+        .args(["-x", "vrserver"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    let driver_dir = installed_driver_dir();
+    let driver_so = driver_dir.join("bin/linux64/driver_pico_linux.so");
+    let driver_installed = driver_so.exists();
+
+    let driver_str = driver_dir.to_string_lossy().to_string();
+    let driver_registered = fs::read_to_string(openvr_paths_file())
+        .ok()
+        .and_then(|txt| serde_json::from_str::<serde_json::Value>(&txt).ok())
+        .and_then(|v| {
+            v.get("external_drivers")?
+                .as_array()
+                .map(|arr| arr.iter().any(|x| x.as_str() == Some(driver_str.as_str())))
+        })
+        .unwrap_or(false);
+
+    let vk_layer_json = installed_vk_layer_json();
+    let vk_layer_installed = vk_layer_json.exists() && installed_vk_layer_so().exists();
+
+    SteamVrStatus {
+        vrserver_running,
+        driver_installed,
+        driver_registered,
+        vk_layer_installed,
+        driver_dir,
+        vk_layer_json,
+    }
+}
+
+/// Install `driver_pico_linux.so`, input profiles, optional legacy Vulkan capture layer,
+/// and register in `openvrpaths.vrpath`.
+///
+/// By default (`install_vk_layer = false`), uses SteamVR's modern Linux Direct Mode API
+/// (`IVRDriverDirectModeComponent_009` + `IVRIPCResourceManagerClient_003`) built directly into
+/// `driver_pico_linux.so` without requiring any Vulkan implicit layer.
+pub fn install_and_register_steamvr(install_vk_layer: bool) -> Result<String> {
+    let driver_dir = installed_driver_dir();
+    let bin_dir = driver_dir.join("bin/linux64");
+    let input_dir = driver_dir.join("resources/input");
+    let settings_dir = driver_dir.join("resources/settings");
+
+    fs::create_dir_all(&bin_dir)?;
+    fs::create_dir_all(&input_dir)?;
+    fs::create_dir_all(&settings_dir)?;
+
+    let src_driver = find_built_so("driver_pico_linux.so").ok_or_else(|| {
+        anyhow::anyhow!("driver_pico_linux.so not found; run `./steamvr-driver/build.sh` first")
+    })?;
+    fs::copy(&src_driver, bin_dir.join("driver_pico_linux.so"))
+        .with_context(|| format!("copying {}", src_driver.display()))?;
+
+    // Write driver.vrdrivermanifest
+    fs::write(
+        driver_dir.join("driver.vrdrivermanifest"),
+        r#"{
+  "alwaysActivate": true,
+  "name": "pico_linux",
+  "directory": "",
+  "resourceOnly": false,
+  "hmd_presence": []
+}
+"#,
+    )?;
+
+    // Write default.vrsettings
+    fs::write(
+        settings_dir.join("default.vrsettings"),
+        r#"{
+  "driver_pico_linux": {
+    "enable": true,
+    "loadPriority": 100
+  }
+}
+"#,
+    )?;
+
+    // Write PICO 4 / 4 Ultra OpenVR input profile
+    fs::write(
+        input_dir.join("pico_controller_profile.json"),
+        PICO_CONTROLLER_PROFILE_JSON,
+    )?;
+
+    // Register in ~/.config/openvr/openvrpaths.vrpath (preserving existing entries!)
+    register_driver_in_openvrpaths(&driver_dir)?;
+
+    // Optionally install legacy ALVR-style Vulkan implicit capture layer
+    let mut layer_note = String::from(" (native Direct Mode API built-in)");
+    if install_vk_layer {
+        if let Some(src_layer) = find_built_so("libpico_vulkan_layer.so") {
+            let dst_so = installed_vk_layer_so();
+            fs::copy(&src_layer, &dst_so)?;
+            let json_path = installed_vk_layer_json();
+            if let Some(p) = json_path.parent() {
+                fs::create_dir_all(p)?;
+            }
+            let layer_json = serde_json::json!({
+                "file_format_version": "1.0.0",
+                "layer": {
+                    "name": "VK_LAYER_PICO_CONNECT_capture",
+                    "type": "GLOBAL",
+                    "library_path": dst_so.to_string_lossy(),
+                    "api_version": "1.3.261",
+                    "implementation_version": "1",
+                    "description": "PICO Connect Linux SteamVR vrcompositor fallback capture layer",
+                    "disable_environment": {
+                        "DISABLE_PICO_VK_CAPTURE": "1"
+                    }
+                }
+            });
+            fs::write(&json_path, serde_json::to_string_pretty(&layer_json)?)?;
+            layer_note = " + optional fallback Vulkan capture layer installed".to_string();
+        }
+    } else {
+        // Ensure stale legacy implicit layer manifest does not interfere with Direct Mode
+        let _ = fs::remove_file(installed_vk_layer_json());
+    }
+
+    info!(dir = %driver_dir.display(), "installed & registered PICO Linux SteamVR driver");
+    Ok(format!("SteamVR driver installed and registered{layer_note}"))
+}
+
+/// Unregister driver from `openvrpaths.vrpath` and remove Vulkan capture layer manifest.
+pub fn unregister_steamvr() -> Result<String> {
+    let driver_dir = installed_driver_dir();
+    let driver_str = driver_dir.to_string_lossy().to_string();
+    let vrpath = openvr_paths_file();
+    if vrpath.exists() {
+        let txt = fs::read_to_string(&vrpath)?;
+        let mut v: serde_json::Value = serde_json::from_str(&txt)?;
+        if let Some(arr) = v.get_mut("external_drivers").and_then(|x| x.as_array_mut()) {
+            arr.retain(|item| item.as_str() != Some(driver_str.as_str()));
+        }
+        fs::write(&vrpath, serde_json::to_string_pretty(&v)?)?;
+    }
+    let _ = fs::remove_file(installed_vk_layer_json());
+    Ok("Unregistered SteamVR driver and Vulkan capture layer".to_string())
+}
+
+fn register_driver_in_openvrpaths(driver_dir: &Path) -> Result<()> {
+    let vrpath = openvr_paths_file();
+    if let Some(parent) = vrpath.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut root = if vrpath.exists() {
+        let raw = fs::read_to_string(&vrpath)?;
+        let backup = vrpath.with_extension("vrpath.pico-backup");
+        if !backup.exists() {
+            let _ = fs::write(&backup, &raw);
+        }
+        serde_json::from_str::<serde_json::Value>(&raw)?
+    } else {
+        serde_json::json!({
+            "config": [home_dir().join(".local/share/Steam/config").to_string_lossy()],
+            "external_drivers": [],
+            "jsonid": "vrpathreg",
+            "log": [home_dir().join(".local/share/Steam/logs").to_string_lossy()],
+            "runtime": [home_dir().join(".local/share/Steam/steamapps/common/SteamVR").to_string_lossy()],
+            "version": 1
+        })
+    };
+
+    let driver_str = driver_dir.to_string_lossy().to_string();
+    let arr = root
+        .as_object_mut()
+        .context("openvrpaths root not object")?
+        .entry("external_drivers")
+        .or_insert_with(|| serde_json::json!([]));
+    if let Some(list) = arr.as_array_mut() {
+        if !list.iter().any(|x| x.as_str() == Some(driver_str.as_str())) {
+            list.push(serde_json::Value::String(driver_str));
+        }
+    }
+
+    fs::write(&vrpath, serde_json::to_string_pretty(&root)?)?;
+    Ok(())
+}
+
+pub fn launch_steamvr() -> Result<()> {
+    Command::new("xdg-open")
+        .arg("steam://rungameid/250820")
+        .spawn()
+        .context("launching SteamVR via steam://rungameid/250820")?;
+    Ok(())
+}
+
+const PICO_CONTROLLER_PROFILE_JSON: &str = r#"{
+  "jsonid": "input_profile",
+  "controller_type": "pico_controller",
+  "device_class": "TrackedDeviceClass_Controller",
+  "resource_root": "pico_linux",
+  "input_bindingui_mode": "controller_handed",
+  "should_show_binding_errors": true,
+  "input_source": {
+    "/input/a": { "type": "button", "click": true, "touch": true, "order": 1 },
+    "/input/b": { "type": "button", "click": true, "touch": true, "order": 2 },
+    "/input/x": { "type": "button", "click": true, "touch": true, "order": 3 },
+    "/input/y": { "type": "button", "click": true, "touch": true, "order": 4 },
+    "/input/system": { "type": "button", "click": true, "order": 5 },
+    "/input/application_menu": { "type": "button", "click": true, "order": 6 },
+    "/input/trigger": { "type": "trigger", "value": true, "click": true, "touch": true, "order": 7 },
+    "/input/grip": { "type": "trigger", "value": true, "click": true, "order": 8 },
+    "/input/joystick": { "type": "joystick", "click": true, "touch": true, "order": 9 },
+    "/input/thumbrest": { "type": "button", "touch": true, "order": 10 },
+    "/pose/raw": { "type": "pose" },
+    "/output/haptic": { "type": "vibration" }
+  }
+}
+"#;

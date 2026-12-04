@@ -1,0 +1,48 @@
+syntax = "proto3";
+
+package ps_rpc;
+
+import public "ps_rpc/streaming/mr/pico_spatial_sensing.proto";
+
+enum PersistenceLocationPICO {
+  PERSISTENCE_LOCATION_LOCAL_PICO = 0;
+  PERSISTENCE_LOCATION_MAX_ENUM_PICO = 2147483647;
+}
+
+message SenseDataProviderCreateInfoSpatialAnchorPICO {
+  ps_rpc.SenseDataProviderCreateInfoBaseHeaderPICO create_info_base_header_pico = 1001;
+}
+
+message SpatialAnchorCreateInfoPICO {
+  uint64 space = 1001;
+  ps_rpc.Pose pose = 1002;
+  int64 time = 1003;
+}
+
+message SpatialAnchorCreateCompletionPICO {
+  int32 future_result = 1001;
+  uint64 anchor = 1002;
+  bytes uuid = 1003;
+}
+
+message SpatialAnchorPersistInfoPICO {
+  ps_rpc.PersistenceLocationPICO location = 1001;
+  uint64 anchor = 1002;
+}
+
+message SpatialAnchorPersistCompletionPICO {
+  int32 future_result = 1001;
+  uint64 anchor = 1002;
+  bytes uuid = 1003;
+}
+
+message SpatialAnchorUnpersistInfoPICO {
+  ps_rpc.PersistenceLocationPICO location = 1001;
+  uint64 anchor = 1002;
+}
+
+message SpatialAnchorUnpersistCompletionPICO {
+  int32 future_result = 1001;
+  uint64 anchor = 1002;
+  bytes uuid = 1003;
+}

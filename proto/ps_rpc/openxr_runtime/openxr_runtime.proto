@@ -1,0 +1,33 @@
+syntax = "proto3";
+
+package ps_rpc.openxr_runtime;
+
+import public "ps_rpc/common.proto";
+
+enum OpenXrAppOperation {
+  kOpenXrAppOPUndef = 0;
+  kOpenXrAppOPOpen = 1;
+  kOpenXrAppOPClose = 2;
+  kOpenXrAppOPUpdate = 3;
+}
+
+message StartOpenXRStreaming {
+  ps_rpc.DeviceInfo device_info = 101;
+  string session_id = 102;
+  int32 width = 201;
+  int32 height = 202;
+  int32 frame_rate = 203;
+  bool alpha_extension = 204;
+  bool depth_extension = 205;
+}
+
+message StopOpenXRStreaming {
+  ps_rpc.Result reason = 101;
+  string session_id = 102;
+}
+
+message UpdateOpenXrAppEvent {
+  ps_rpc.openxr_runtime.OpenXrAppOperation operation = 301;
+  string app_name = 401;
+  string app_id = 402;
+}
