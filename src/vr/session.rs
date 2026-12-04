@@ -65,11 +65,32 @@ pub enum VrFrameSource {
 pub struct PoseSnapshot {
     pub active: bool,
     pub timestamp_ns: i64,
+    #[serde(skip)]
+    pub last_updated: Option<Instant>,
     pub position: [f32; 3],
     pub orientation: [f32; 4], // x, y, z, w
     pub linear_velocity: [f32; 3],
     pub angular_velocity: [f32; 3],
     pub location_flags: u64,
+}
+
+const CONTROLLER_STALE_TIMEOUT: Duration = Duration::from_millis(500);
+
+impl PoseSnapshot {
+    pub fn expire_if_stale(&mut self, now: Instant) -> bool {
+        if self.active {
+            let stale = self
+                .last_updated
+                .map(|t| now.saturating_duration_since(t) > CONTROLLER_STALE_TIMEOUT)
+                .unwrap_or(true);
+            if stale {
+                self.active = false;
+                self.last_updated = None;
+                return true;
+            }
+        }
+        false
+    }
 }
 
 impl From<&DevicePose> for PoseSnapshot {
@@ -81,6 +102,7 @@ impl From<&DevicePose> for PoseSnapshot {
         Self {
             active: p.active,
             timestamp_ns: p.timestamp_ns,
+            last_updated: p.active.then(Instant::now),
             position: pos.map(|v| [v.x, v.y, v.z]).unwrap_or([0.0; 3]),
             orientation: rot
                 .map(|q| [q.x, q.y, q.z, q.w])
@@ -101,6 +123,17 @@ pub struct ControllerSnapshot {
     pub trigger: f32,
     pub grip: f32,
     pub battery_percent: i32,
+}
+
+impl ControllerSnapshot {
+    pub fn clear_inputs(&mut self) {
+        self.active = false;
+        self.state_bitmask = 0;
+        self.joystick_x = 0.0;
+        self.joystick_y = 0.0;
+        self.trigger = 0.0;
+        self.grip = 0.0;
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -508,6 +541,12 @@ impl VrTrackingHub {
     pub fn snapshot(&self) -> VrTrackingState {
         let mut snap = self.state.read().unwrap().clone();
         let now = Instant::now();
+        if snap.left_controller_pose.expire_if_stale(now) {
+            snap.left_controller.clear_inputs();
+        }
+        if snap.right_controller_pose.expire_if_stale(now) {
+            snap.right_controller.clear_inputs();
+        }
         snap.left_hand.expire_if_stale(now);
         snap.right_hand.expire_if_stale(now);
         snap.hand_tracking_active = snap.left_hand.active || snap.right_hand.active;
@@ -534,9 +573,15 @@ impl VrTrackingHub {
                     }
                     (DeviceType::KDeviceTypeHandController, SideType::KSideLeft) => {
                         st.left_controller_pose = PoseSnapshot::from(p);
+                        if !p.active {
+                            st.left_controller.clear_inputs();
+                        }
                     }
                     (DeviceType::KDeviceTypeHandController, SideType::KSideRight) => {
                         st.right_controller_pose = PoseSnapshot::from(p);
+                        if !p.active {
+                            st.right_controller.clear_inputs();
+                        }
                     }
                     _ => {}
                 }
@@ -551,53 +596,57 @@ impl VrTrackingHub {
 
     pub fn on_controller_button(&self, ev: &ControllerButtonEvent) {
         {
-            let mut st = self.state.write().unwrap();
-            let target = match SideType::try_from(ev.hand_side).ok() {
-                Some(SideType::KSideLeft) => &mut st.left_controller,
-                Some(SideType::KSideRight) => &mut st.right_controller,
+            let mut guard = self.state.write().unwrap();
+            let st = &mut *guard;
+            let (target, pose) = match SideType::try_from(ev.hand_side).ok() {
+                Some(SideType::KSideLeft) => (&mut st.left_controller, &mut st.left_controller_pose),
+                Some(SideType::KSideRight) => (&mut st.right_controller, &mut st.right_controller_pose),
                 _ => return,
             };
-            target.active = ev.active;
-            target.state_bitmask = ev.state;
-            target.joystick_x = ev.joystick_x;
-            target.joystick_y = ev.joystick_y;
-            target.trigger = ev.trigger_value;
-            target.grip = ev.grip_value;
+            if ev.active {
+                target.active = true;
+                target.state_bitmask = ev.state;
+                target.joystick_x = ev.joystick_x;
+                target.joystick_y = ev.joystick_y;
+                target.trigger = ev.trigger_value;
+                target.grip = ev.grip_value;
+            } else {
+                target.clear_inputs();
+                pose.active = false;
+                pose.last_updated = None;
+            }
         }
         self.broadcast_ipc();
     }
 
     pub fn on_controller_state(&self, ev: &ControllerStateEvent) {
-        let mut st = self.state.write().unwrap();
-        for c in &ev.states {
-            match SideType::try_from(c.side_type).ok() {
-                Some(SideType::KSideLeft) => {
-                    st.left_controller.active = c.active;
-                    st.left_controller.battery_percent = c.battery_percent;
-                    if !c.active {
-                        st.left_controller_pose.active = false;
-                        st.left_controller.state_bitmask = 0;
-                        st.left_controller.joystick_x = 0.0;
-                        st.left_controller.joystick_y = 0.0;
-                        st.left_controller.trigger = 0.0;
-                        st.left_controller.grip = 0.0;
+        {
+            let mut st = self.state.write().unwrap();
+            for c in &ev.states {
+                match SideType::try_from(c.side_type).ok() {
+                    Some(SideType::KSideLeft) => {
+                        st.left_controller.active = c.active;
+                        st.left_controller.battery_percent = c.battery_percent;
+                        if !c.active {
+                            st.left_controller_pose.active = false;
+                            st.left_controller_pose.last_updated = None;
+                            st.left_controller.clear_inputs();
+                        }
                     }
-                }
-                Some(SideType::KSideRight) => {
-                    st.right_controller.active = c.active;
-                    st.right_controller.battery_percent = c.battery_percent;
-                    if !c.active {
-                        st.right_controller_pose.active = false;
-                        st.right_controller.state_bitmask = 0;
-                        st.right_controller.joystick_x = 0.0;
-                        st.right_controller.joystick_y = 0.0;
-                        st.right_controller.trigger = 0.0;
-                        st.right_controller.grip = 0.0;
+                    Some(SideType::KSideRight) => {
+                        st.right_controller.active = c.active;
+                        st.right_controller.battery_percent = c.battery_percent;
+                        if !c.active {
+                            st.right_controller_pose.active = false;
+                            st.right_controller_pose.last_updated = None;
+                            st.right_controller.clear_inputs();
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
         }
+        self.broadcast_ipc();
     }
 
     pub fn on_fov_changed(&self, ev: &FovChangedEvent) {
@@ -1103,4 +1152,108 @@ fn render_vr_horizon_frame(
         }
     }
     rgb
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::ps_rpc::{HandAimState, HandJointLocation, Pose, Quaternion, Vector};
+
+    #[test]
+    fn seamless_controller_to_hand_and_back_switch() {
+        let hub = VrTrackingHub::new();
+
+        // 1. Both physical controllers active
+        hub.on_device_pose(&DevicePoseEvent {
+            timestamp_ns: 1,
+            pose_arr: vec![
+                DevicePose {
+                    device_type: DeviceType::KDeviceTypeHandController as i32,
+                    hand_side: Some(SideType::KSideLeft as i32),
+                    active: true,
+                    ..Default::default()
+                },
+                DevicePose {
+                    device_type: DeviceType::KDeviceTypeHandController as i32,
+                    hand_side: Some(SideType::KSideRight as i32),
+                    active: true,
+                    ..Default::default()
+                },
+            ],
+        });
+        hub.on_controller_button(&ControllerButtonEvent {
+            hand_side: SideType::KSideLeft as i32,
+            active: true,
+            trigger_value: 0.9,
+            ..Default::default()
+        });
+        let s1 = hub.snapshot();
+        assert!(s1.left_controller_pose.active && s1.right_controller_pose.active);
+        assert!((s1.left_controller.trigger - 0.9).abs() < 1e-4);
+
+        // 2. Left controller reports active=false via button event while left bare hand arrives ->
+        //    Left switches seamlessly to hand, Right stays physical controller!
+        hub.on_controller_button(&ControllerButtonEvent {
+            hand_side: SideType::KSideLeft as i32,
+            active: false,
+            trigger_value: 0.9,
+            ..Default::default()
+        });
+        hub.on_hand_tracking(&HandJointLocationsEvent {
+            hand_joints: vec![HandJointLocations {
+                side_type: SideType::KSideLeft as i32,
+                timestamp_ns: 2,
+                is_active: true,
+                joint_locations: vec![HandJointLocation {
+                    location_flags: 0x3,
+                    pose: Some(Pose {
+                        position: Some(Vector { x: -0.2, y: 1.2, z: -0.3 }),
+                        orientation: Some(Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }),
+                    }),
+                    radius: 0.01,
+                }],
+                joint_velocities: Vec::new(),
+                aim_state: Some(HandAimState {
+                    status: 0x3,
+                    aim_pose: Some(Pose {
+                        position: Some(Vector { x: -0.2, y: 1.2, z: -0.3 }),
+                        orientation: Some(Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }),
+                    }),
+                    pinch_strength_index: 0.8,
+                    ..Default::default()
+                }),
+                interaction_state: None,
+            }],
+        });
+        let s2 = hub.snapshot();
+        assert!(!s2.left_controller_pose.active);
+        assert_eq!(s2.left_controller.trigger, 0.0);
+        assert!(s2.left_hand.active && s2.left_hand.aim_valid);
+        assert!(s2.right_controller_pose.active);
+
+        // 3. Simulate right controller set down on desk without active=false (stale > 500ms) ->
+        //    Right controller auto-expires so bare hand can take over seamlessly!
+        {
+            let mut st = hub.state.write().unwrap();
+            st.right_controller_pose.last_updated =
+                Some(Instant::now() - Duration::from_millis(600));
+            st.right_controller.trigger = 0.5;
+        }
+        let s3 = hub.snapshot();
+        assert!(!s3.right_controller_pose.active);
+        assert_eq!(s3.right_controller.trigger, 0.0);
+
+        // 4. Pick left controller back up -> immediately switches back to physical controller
+        hub.on_device_pose(&DevicePoseEvent {
+            timestamp_ns: 3,
+            pose_arr: vec![DevicePose {
+                device_type: DeviceType::KDeviceTypeHandController as i32,
+                hand_side: Some(SideType::KSideLeft as i32),
+                active: true,
+                ..Default::default()
+            }],
+        });
+        let s4 = hub.snapshot();
+        assert!(s4.left_controller_pose.active);
+    }
 }
