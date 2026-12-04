@@ -6,7 +6,7 @@
 
 基于对官方 `PICOConnect-v20.6.7.8` 桌面端的协议与 Shader 逆向分析还原，完整覆盖以下能力：
 
-- **传输层与多路复用**：TCP + 纯 Rust（`nusb`）USB Bulk（覆盖全部 30 组 PICO VID/PID）、10 字节帧头（`[0x4A, 0xA4]` + CRC16）、控制/视频优先级队列与 17 字节重连握手包
+- **传输层与多路复用**：TCP + 纯 Rust（`nusb`）USB Bulk（覆盖全部 30 组 PICO VID/PID）、10 字节帧头（`[0x4A, 0xA4]` + CRC16）、控制/视频优先级队列、Linux DSCP AF41 QoS（`IP_TOS`/`SO_PRIORITY`）与 TCP KeepAlive、`TCP_INFO` 拥塞感知 + 陈旧视频队列清理（`DropQueuedMediaData`）与关键帧重同步，以及 17 字节 `PRC1` 5 秒断线透明重连
 - **局域网发现**：UDP 广播（`61375` / `61537` / `61735`，密钥 `PicoStreamingServiceDiscoveryBroadcast000`）+ mDNS（`_picoxrss2._tcp.local.`）
 - **完整 RPC 协议栈**：全部 26 个 `.proto` 编译生成，完整处理 Channel 0（`StreamingServer`）、Switch 通道（`PICOConnect` / `EventServer`）、KeepAlive 与 NTP 风格 `ClockSync`
 - **DP-VR 无损直连模式（DisplayPort 1.4 + DSC）** *（实验性：基于官方协议与 DXBC Shader 完整复刻，待实机联调验证）*：

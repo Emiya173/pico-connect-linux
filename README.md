@@ -6,7 +6,7 @@ An open-source Linux (NixOS-friendly) reimplementation of **PICO Connect v20.6.7
 
 Based on protocol & shader analysis of the official `PICOConnect-v20.6.7.8` desktop clients, covering:
 
-- **Multiplexed Transport**: TCP + pure-Rust (`nusb`) USB Bulk (all 30 PICO VID/PID pairs), 10-byte packet framing (`[0x4A, 0xA4]` + CRC16), priority control/video queues, and 17-byte reconnect handshake
+- **Multiplexed Transport**: TCP + pure-Rust (`nusb`) USB Bulk (all 30 PICO VID/PID pairs), 10-byte packet framing (`[0x4A, 0xA4]` + CRC16), priority control/video queues, Linux DSCP AF41 QoS (`IP_TOS`/`SO_PRIORITY`) & TCP keepalive, `TCP_INFO` congestion detection + stale video queue purging (`DropQueuedMediaData`) & IDR keyframe resync, and 17-byte `PRC1` 5-second transparent TCP reconnect
 - **LAN Discovery**: UDP broadcast (`61375` / `61537` / `61735`, key `PicoStreamingServiceDiscoveryBroadcast000`) + mDNS (`_picoxrss2._tcp.local.`)
 - **Complete RPC Stack**: All 26 `.proto` definitions compiled via `prost`, handling Channel 0 (`StreamingServer`), Switch channel (`PICOConnect` / `EventServer`), KeepAlive, and NTP-style `ClockSync`
 - **Lossless DP-VR Direct Mode (DisplayPort 1.4 + DSC)** *(experimental — implemented from official protocol/DXBC shaders, awaiting live hardware verification)*:

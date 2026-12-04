@@ -19,7 +19,7 @@ use crate::discovery::mdns::spawn_mdns_discovery;
 use crate::proto::ps_rpc::ControllerVibrationEvent;
 use crate::proto::ps_rpc::pico_connect::{DisplayInfo, InputDeviceEvent};
 use crate::session::{PeerSession, ServerConfig};
-use crate::transport::tcp::{connect_tcp, spawn_tcp_transport};
+use crate::transport::tcp::{TcpReconnectRegistry, accept_tcp_with_reconnect, connect_tcp};
 use crate::transport::usb::spawn_usb_watcher;
 use crate::vr::face_tracking::FaceTrackingMode;
 use crate::vr::session::VrTrackingHub;
@@ -388,6 +388,7 @@ pub async fn start_server_runtime(
 
     tokio::spawn(async move {
         let dialed_peers = Arc::new(Mutex::new(HashSet::<SocketAddr>::new()));
+        let tcp_reconnect_registry = TcpReconnectRegistry::new();
 
         loop {
             tokio::select! {
@@ -401,21 +402,39 @@ pub async fn start_server_runtime(
                     match accept {
                         Ok((stream, peer_addr)) => {
                             info!(peer = %peer_addr, "accepted incoming TCP connection from HMD");
-                            let (sender, rx) = spawn_tcp_transport(stream, peer_addr);
-                            let cur_cfg = live_cfg.read().unwrap().clone();
-                            let sess = PeerSession::with_runtime(
-                                cur_cfg,
-                                sender,
-                                Arc::clone(&vr_hub),
-                                Some(Arc::clone(&status)),
-                                Some(haptic_tx.subscribe()),
-                                Some(tracking_cmd_tx.subscribe()),
-                                Some(stop_rx.clone()),
-                            )
-                            .with_pch_input(pch_input_tx.subscribe())
-                            .with_virtual_displays(vdisp_mgr.clone());
+                            let reg = tcp_reconnect_registry.clone();
+                            let cfg_lock = Arc::clone(&live_cfg);
+                            let hub = Arc::clone(&vr_hub);
+                            let st = Arc::clone(&status);
+                            let h_tx = haptic_tx.clone();
+                            let t_tx = tracking_cmd_tx.clone();
+                            let p_tx = pch_input_tx.clone();
+                            let s_rx = stop_rx.clone();
+                            let vd = vdisp_mgr.clone();
                             tokio::spawn(async move {
-                                sess.run(rx, false).await;
+                                match accept_tcp_with_reconnect(stream, peer_addr, reg).await {
+                                    Ok(Some((sender, rx))) => {
+                                        let cur_cfg = cfg_lock.read().unwrap().clone();
+                                        let sess = PeerSession::with_runtime(
+                                            cur_cfg,
+                                            sender,
+                                            hub,
+                                            Some(st),
+                                            Some(h_tx.subscribe()),
+                                            Some(t_tx.subscribe()),
+                                            Some(s_rx),
+                                        )
+                                        .with_pch_input(p_tx.subscribe())
+                                        .with_virtual_displays(vd);
+                                        sess.run(rx, false).await;
+                                    }
+                                    Ok(None) => {
+                                        // Socket was transparently rebound to an existing PeerSession via PRC1 token
+                                    }
+                                    Err(e) => {
+                                        warn!(peer = %peer_addr, "incoming TCP handshake/peek failed: {e}");
+                                    }
+                                }
                             });
                         }
                         Err(e) => warn!("TCP accept error: {e}"),

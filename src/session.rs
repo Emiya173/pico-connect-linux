@@ -128,7 +128,11 @@ pub struct ServerConfig {
     pub gamma: f32,
     /// Color mode (`"default"`, `"vivid"`, `"bright"`, `"natural"`).
     pub color_mode: String,
-    /// Dynamic / auto bitrate (`game.autoBitrate`).
+    /// Dynamic / auto bitrate flag (`game.autoBitrate`).
+    /// NOTE: Currently forwarded in `config_json` only. Official companion `UdpProbeSession`
+    /// (`SessionParam.udp_probe`) + dynamic mid-stream encoder bitrate ABR (`AbrSessionRuntime`)
+    /// is not yet implemented; Wi-Fi TCP congestion recovery currently uses Linux `TCP_INFO` +
+    /// stale video queue purging + IDR keyframe resync in `transport::tcp`.
     pub auto_bitrate: bool,
     /// Frame buffering for jitter smoothing (`game.frameBuffer`).
     pub frame_buffer: bool,
@@ -570,6 +574,7 @@ impl PeerSession {
         let mut tracking_cmd_rx = self.tracking_cmd_rx.take();
         let mut pch_input_rx = self.pch_input_rx.take();
         let mut stop_rx = self.stop_rx.take();
+        let mut transport_resync_rx = self.sender.subscribe_resync();
 
         loop {
             tokio::select! {
@@ -583,6 +588,35 @@ impl PeerSession {
                     if stop_res.is_err() || stop_rx.as_ref().map(|r| *r.borrow()).unwrap_or(true) {
                         info!(peer = %self.sender.peer_addr(), "stopping peer session on shutdown");
                         break;
+                    }
+                }
+                resync_res = async {
+                    if let Some(rx) = transport_resync_rx.as_mut() {
+                        rx.changed().await
+                    } else {
+                        std::future::pending::<Result<(), watch::error::RecvError>>().await
+                    }
+                } => {
+                    match resync_res {
+                        Ok(()) => {
+                            let mut triggered = 0usize;
+                            for role in self.channel_roles.values() {
+                                if let ChannelRole::VideoKeyframeFeedback { keyframe_tx } = role {
+                                    let _ = keyframe_tx.try_send(());
+                                    triggered += 1;
+                                }
+                            }
+                            if triggered > 0 {
+                                info!(
+                                    peer = %self.sender.peer_addr(),
+                                    streams = triggered,
+                                    "triggered IDR keyframe resync after TCP congestion purge or reconnect"
+                                );
+                            }
+                        }
+                        Err(_) => {
+                            transport_resync_rx = None;
+                        }
                     }
                 }
                 pkt = rx.recv() => {
@@ -2155,6 +2189,7 @@ impl PeerSession {
             audio_streams: pending_audio.streams.clone(),
             video_streams,
             event_streams: Vec::new(),
+            // Deferred: companion UdpProbeSession + dynamic encoder bitrate ABR not yet implemented.
             udp_probe: None,
         };
 
@@ -2455,6 +2490,7 @@ impl PeerSession {
             audio_streams: pending_audio.streams.clone(),
             video_streams,
             event_streams,
+            // Deferred: companion UdpProbeSession + dynamic encoder bitrate ABR not yet implemented.
             udp_probe: None,
         };
 
