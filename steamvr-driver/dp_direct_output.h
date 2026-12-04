@@ -24,6 +24,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -38,6 +39,17 @@
 #include <vector>
 
 namespace pico_dp {
+
+inline void DpLog(const char* fmt, ...) {
+    auto* log = vr::VRDriverLog();
+    if (!log) return;
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    log->Log(buf);
+}
 
 constexpr uint32_t kDpTargetWidth = 5176;
 constexpr uint32_t kDpTargetHeight = 2804;
@@ -132,6 +144,19 @@ inline bool SysfsConnectorMatchesPico(const std::string& conn_name) {
                 matched = true;
                 break;
             }
+        }
+        // Also check sysfs modes for exact 5176x2804 DP-VR timing (in case PNP ID differs on Space Pro)
+        std::string modes_path = "/sys/class/drm/" + dname + "/modes";
+        if (FILE* mf = std::fopen(modes_path.c_str(), "r")) {
+            char line[128];
+            while (std::fgets(line, sizeof(line), mf)) {
+                if (std::strstr(line, "5176x2804") != nullptr) {
+                    matched = true;
+                    break;
+                }
+            }
+            std::fclose(mf);
+            if (matched) break;
         }
     }
     ::closedir(dir);
@@ -294,6 +319,8 @@ public:
                 }
             }) ||
             lease_dev_globals.empty()) {
+            DpLog("[pico_dp] Wayland lease: no wp_drm_lease_device_v1 globals advertised (sock=%s)\n",
+                  sock_path.c_str());
             close_unused_fds();
             ::close(fd);
             return false;
@@ -368,6 +395,12 @@ public:
         }
 
         // Select matching PICO connector (strictly honor PICO_DP_CONNECTOR if set)
+        DpLog("[pico_dp] Wayland lease: %zu device(s), %zu leasable connector(s)\n",
+              lease_dev_globals.size(), conns.size());
+        for (const auto& [id, c] : conns) {
+            DpLog("[pico_dp]   leasable connector: name='%s' desc='%s' drm_id=%u\n",
+                  c.name.c_str(), c.desc.c_str(), c.drm_conn_id);
+        }
         const char* env_conn = std::getenv("PICO_DP_CONNECTOR");
         const ConnInfo* chosen = nullptr;
         for (const auto& [id, c] : conns) {
@@ -394,6 +427,7 @@ public:
             chosen = &conns.begin()->second;
         }
         if (!chosen) {
+            DpLog("[pico_dp] Wayland lease: no matching PICO connector found (hint: check DRM non-desktop property or PICO_DP_CONNECTOR)\n");
             close_unused_fds();
             ::close(fd);
             return false;
@@ -930,29 +964,48 @@ private:
             WaylandLeaseResult lr{};
             if (WaylandDrmLeaseClient::TryAcquire(lr)) {
                 VkDisplayKHR d = VK_NULL_HANDLE;
-                if (pfn_get_drm_display_(phys_, lr.lease_fd, lr.drm_connector_id, &d) == VK_SUCCESS &&
-                    d != VK_NULL_HANDLE &&
-                    pfn_acquire_drm_display_(phys_, lr.lease_fd, d) == VK_SUCCESS) {
+                VkResult r1 = pfn_get_drm_display_(phys_, lr.lease_fd, lr.drm_connector_id, &d);
+                VkResult r2 = (r1 == VK_SUCCESS && d != VK_NULL_HANDLE)
+                                  ? pfn_acquire_drm_display_(phys_, lr.lease_fd, d)
+                                  : VK_ERROR_INITIALIZATION_FAILED;
+                if (r1 == VK_SUCCESS && d != VK_NULL_HANDLE && r2 == VK_SUCCESS) {
+                    DpLog("[pico_dp] Acquired Wayland DRM lease display: conn='%s' drm_id=%u\n",
+                          lr.connector_name.c_str(), lr.drm_connector_id);
                     lease_ = lr;
                     acquired_display_ = d;
                     out_disp = d;
                     return true;
                 }
+                DpLog("[pico_dp] Wayland DRM lease Vulkan acquire failed: conn='%s' drm_id=%u get=%d acq=%d\n",
+                      lr.connector_name.c_str(), lr.drm_connector_id, static_cast<int>(r1), static_cast<int>(r2));
                 ::close(lr.lease_fd);
                 ::close(lr.wl_fd);
             }
+        } else {
+            DpLog("[pico_dp] VK_EXT_acquire_drm_display procs missing (get=%d acq=%d)\n",
+                  pfn_get_drm_display_ ? 1 : 0, pfn_acquire_drm_display_ ? 1 : 0);
         }
 
         // Path B: Direct Vulkan VK_KHR_display enumeration
-        if (!pfn_get_disp_props_ || !pfn_get_disp_modes_) return false;
+        if (!pfn_get_disp_props_ || !pfn_get_disp_modes_) {
+            DpLog("[pico_dp] VK_KHR_display procs missing\n");
+            return false;
+        }
         uint32_t dcount = 0;
-        if (pfn_get_disp_props_(phys_, &dcount, nullptr) != VK_SUCCESS || dcount == 0) return false;
+        VkResult dr = pfn_get_disp_props_(phys_, &dcount, nullptr);
+        if (dr != VK_SUCCESS || dcount == 0) {
+            DpLog("[pico_dp] VK_KHR_display returned count=%u (res=%d)\n", dcount, static_cast<int>(dr));
+            return false;
+        }
         std::vector<VkDisplayPropertiesKHR> dprops(dcount);
         if (pfn_get_disp_props_(phys_, &dcount, dprops.data()) != VK_SUCCESS) return false;
+        DpLog("[pico_dp] VK_KHR_display enumerated %u display(s)\n", dcount);
 
         const char* env_conn = std::getenv("PICO_DP_CONNECTOR");
         for (const auto& dp : dprops) {
             std::string name = dp.displayName ? dp.displayName : "";
+            DpLog("[pico_dp]   VK_KHR_display: '%s' (%ux%u)\n", name.c_str(),
+                  dp.physicalResolution.width, dp.physicalResolution.height);
             if (env_conn && *env_conn) {
                 if (name.find(env_conn) != std::string::npos) {
                     out_disp = dp.display;
@@ -978,6 +1031,7 @@ private:
                 }
             }
         }
+        DpLog("[pico_dp] No matching PICO DP display found on primary Vulkan GPU\n");
         return false;
     }
 
@@ -1023,7 +1077,12 @@ private:
                 best_h = kDpTargetHeight;
             }
         }
-        if (chosen_mode == VK_NULL_HANDLE || best_w < 920 || best_h < 8) return false;
+        if (chosen_mode == VK_NULL_HANDLE || best_w < 920 || best_h < 8) {
+            DpLog("[pico_dp] InitOutput: no valid 5176x2804 display mode found (mcnt=%u)\n", mcnt);
+            return false;
+        }
+        DpLog("[pico_dp] InitOutput: selected display mode %ux%u (rate_diff=%u mHz)\n",
+              best_w, best_h, best_rate_diff);
 
         // Find a compatible display plane (fail cleanly instead of guessing plane 0)
         uint32_t plane_idx = 0;
@@ -1057,7 +1116,10 @@ private:
                 }
             }
         }
-        if (!found_plane) return false;
+        if (!found_plane) {
+            DpLog("[pico_dp] InitOutput: no compatible display plane found\n");
+            return false;
+        }
 
         VkDisplaySurfaceCreateInfoKHR dsci{};
         dsci.sType = VK_STRUCTURE_TYPE_DISPLAY_SURFACE_CREATE_INFO_KHR;
@@ -1136,8 +1198,12 @@ private:
         sci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
         sci.clipped = VK_TRUE;
         if (pfn_create_swapchain_(device_, &sci, nullptr, &swapchain_) != VK_SUCCESS) {
+            DpLog("[pico_dp] InitOutput: vkCreateSwapchainKHR failed (%ux%u fmt=%d)\n",
+                  swap_w_, swap_h_, static_cast<int>(chosen_fmt.format));
             return false;
         }
+        DpLog("[pico_dp] InitOutput: swapchain ready %ux%u fmt=%d images=%u\n",
+              swap_w_, swap_h_, static_cast<int>(chosen_fmt.format), img_cnt);
 
         uint32_t sc_cnt = 0;
         if (pfn_get_swap_imgs_(device_, swapchain_, &sc_cnt, nullptr) != VK_SUCCESS || sc_cnt == 0) {

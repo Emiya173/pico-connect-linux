@@ -2,6 +2,18 @@
 
 **English** | [简体中文](README_ZH.md)
 
+## Feature Status
+
+| Connection Mode | Feature | Status |
+| :--- | :--- | :---: |
+| **WiFi** | Desktop Streaming | ✅ Working |
+| **WiFi** | Virtual Displays | ✅ Working |
+| **WiFi** | Keyboard & Mouse Sharing (PCH) | ✅ Working |
+| **WiFi** | VR Streaming & Hand Tracking | ✅ Working |
+| **WiFi** | Built-in VRCFT Protocol (Face & Eye Tracking) | ✅ Working |
+| **USB** | USB Mode Features | 🚧 WIP |
+| **DP-VR** | DisplayPort Direct Mode (`5176×2804@90Hz`) | 🚧 WIP |
+
 An open-source Linux (NixOS-friendly) reimplementation of **PICO Connect v20.6.7.8**, **primarily built and adapted for PICO Space Pro on Linux** (while remaining compatible with other PICO headsets using the PICO Connect protocol). It provides the full streaming server protocol, **DisplayPort 1.4 + DSC lossless DP-VR Direct Mode** (`5176×2804@90Hz` via Wayland DRM Lease / Vulkan `VK_KHR_display`), native SteamVR Linux Direct-Mode capture driver (with dynamic 6xxx+ SSAA support), seamless controller ↔ 31-bone hand tracking switching, built-in **VRCFaceTracking (VRCFT)** Unified Expressions v2 engine, native Wayland/KDE seamless mouse/keyboard crossing (PCH) & virtual displays, and a bilingual (Zh/En) `eframe`/`egui` control panel.
 
 Based on protocol & shader analysis of the official `PICOConnect-v20.6.7.8` desktop clients, covering:
@@ -21,7 +33,7 @@ Based on protocol & shader analysis of the official `PICOConnect-v20.6.7.8` desk
 - **Desktop Streaming, Virtual Displays & Seamless PCH**:
   - Multi-monitor detection & **bidirectional** layout synchronization (`kscreen-doctor` on KDE Wayland / `xrandr` on X11)
   - Native KDE Plasma 6 Wayland **Virtual Displays** via `org.freedesktop.portal.ScreenCast` (`SourceType::Virtual`), piped directly into the unified PipeWire → NVENC/VA-API encoder
-  - Native Wayland/KDE **Edge-Crossing Mouse & Keyboard Sharing (PCH)** via `org.freedesktop.portal.InputCapture` v2 + `reis` (EIS) — slide your physical mouse off the monitor edge directly into the PICO headset (slide back or press `ScrollLock` to return)
+  - Native Wayland/KDE **Edge-Crossing Mouse & Keyboard Sharing (PCH)** via `org.freedesktop.portal.InputCapture` v2 + `reis` (EIS) — slide your physical mouse off the monitor edge directly into the PICO headset (slide back or press `Ctrl+Alt+Esc` to return)
   - `/dev/uinput` virtual input injection + PipeWire 48 kHz bidirectional audio (isolated virtual `PICO_Headset_Mic` sink to prevent acoustic feedback)
 - **SteamVR Linux Native Direct-Mode Driver** (`steamvr-driver/driver_pico_linux.so`):
   - Uses OpenVR 2.x Linux Direct-Mode APIs (`IVRDriverDirectModeComponent_009` + `IVRIPCResourceManagerClient_003` + `VK_KHR_external_memory_fd` + `VkMemoryDedicatedAllocateInfo`) with dynamic per-eye render resolution, 256 MiB SHM + GPU `vkCmdBlitImage` downscale for 6xxx+ SteamVR supersampling, HDR (`R16G16B16A16_SFLOAT`), UV bounds, and SBS textures

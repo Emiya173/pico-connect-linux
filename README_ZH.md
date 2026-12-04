@@ -2,6 +2,18 @@
 
 [English](README.md) | **简体中文**
 
+## 功能状态
+
+| 连接模式 | 功能 | 状态 |
+| :--- | :--- | :---: |
+| **WiFi** | 桌面串流 | ✅ 正常 |
+| **WiFi** | 虚拟显示器 | ✅ 正常 |
+| **WiFi** | 键鼠共享（PCH） | ✅ 正常 |
+| **WiFi** | VR 串流 & 手势追踪 | ✅ 正常 |
+| **WiFi** | VRCFT 集成协议（面捕 & 眼追） | ✅ 正常 |
+| **USB** | USB 模式相关功能 | 🚧 WIP |
+| **DP-VR** | DP-VR 直连模式（`5176×2804@90Hz`） | 🚧 WIP |
+
 **主要面向 PICO Space Pro 进行 Linux（NixOS 友好）原生适配**的 **PICO Connect（PICO 互联）v20.6.7.8** 开源协议服务端（同时兼容其他支持 PICO 互联协议的 PICO 头显）。提供完整串流服务端协议、**DisplayPort 1.4 + DSC 无损 DP-VR 直连模式**（经 Wayland DRM Lease / Vulkan `VK_KHR_display` 直出 `5176×2804@90Hz`）、SteamVR Linux 原生 Direct-Mode 采集驱动（支持动态 6xxx+ 超采样）、手柄 ↔ 31 骨骼裸手追踪无缝切换、内置 **VRCFaceTracking (VRCFT)** Unified Expressions v2 引擎、Wayland/KDE 边缘跨屏键鼠联动与原生虚拟显示器，以及中英双语 `eframe`/`egui` 图形控制面板。
 
 基于对官方 `PICOConnect-v20.6.7.8` 桌面端的协议与 Shader 逆向分析还原，完整覆盖以下能力：
@@ -21,7 +33,7 @@
 - **桌面串流、KDE 原生虚拟屏与 Wayland 键鼠跨屏联动 (PCH)**：
   - 多屏检测与 **双向** 显示器坐标同步（KDE Wayland `kscreen-doctor` / X11 `xrandr`）
   - KDE Plasma 6 Wayland **原生虚拟显示器**：基于 `org.freedesktop.portal.ScreenCast`（`SourceType::Virtual`），零虚拟显卡模块直通 PipeWire → NVENC/VA-API 统一编码管线
-  - Wayland/KDE **边缘跨屏键鼠联动 (PCH)**：基于 `org.freedesktop.portal.InputCapture` v2 + `reis`（EIS），物理鼠标滑出所选桌面边缘即无缝切入头显并转发完整键鼠输入（滑回边缘或按 `ScrollLock` 返回桌面）
+  - Wayland/KDE **边缘跨屏键鼠联动 (PCH)**：基于 `org.freedesktop.portal.InputCapture` v2 + `reis`（EIS），物理鼠标滑出所选桌面边缘即无缝切入头显并转发完整键鼠输入（滑回边缘或按 `Ctrl+Alt+Esc` 返回桌面）
   - `/dev/uinput` 虚拟输入注入 + PipeWire 48kHz 双向音频（头显麦克风独立输出至虚拟 `PICO_Headset_Mic` Null Sink，杜绝声学回环）
 - **SteamVR Linux 原生 Direct-Mode 采集驱动**（`steamvr-driver/driver_pico_linux.so`）：
   - 采用 OpenVR 2.x Linux Direct-Mode API（`IVRDriverDirectModeComponent_009` + `IVRIPCResourceManagerClient_003` + `VK_KHR_external_memory_fd` + `VkMemoryDedicatedAllocateInfo`），支持动态单眼渲染分辨率、256 MiB 共享内存 + GPU `vkCmdBlitImage` 缩放（完整兼容 6xxx+ SteamVR 超采样）、HDR（`R16G16B16A16_SFLOAT`）、UV 裁剪/翻转与单图 SBS

@@ -1091,6 +1091,9 @@ public:
         }
 
         if (run_dp) {
+            uint64_t dp_tl_sems[2] = {0, 0};
+            uint64_t dp_tl_vals[2] = {0, 0};
+            uint32_t dp_tl_cnt = 0;
             std::lock_guard<std::mutex> elk(enc_mu_);
             ImportedTex tl_copy{}, tr_copy{};
             {
@@ -1100,6 +1103,28 @@ public:
                 if (!ready_ || it_l == textures_.end() || it_r == textures_.end()) return;
                 tl_copy = it_l->second;
                 tr_copy = it_r->second;
+                if (has_timeline_sem_) {
+                    const uint64_t handles[2] = {dp_layer.left, dp_layer.right};
+                    for (int e = 0; e < 2; ++e) {
+                        uint64_t sem_h = steamvr_sync_.SemaphoreOf(handles[e]);
+                        uint64_t val = 0;
+                        if (sem_h != 0 && steamvr_sync_.Value(sem_h, &val)) {
+                            bool merged = false;
+                            for (uint32_t k = 0; k < dp_tl_cnt; ++k) {
+                                if (dp_tl_sems[k] == sem_h) {
+                                    dp_tl_vals[k] = std::max(dp_tl_vals[k], val);
+                                    merged = true;
+                                    break;
+                                }
+                            }
+                            if (!merged && dp_tl_cnt < 2) {
+                                dp_tl_sems[dp_tl_cnt] = sem_h;
+                                dp_tl_vals[dp_tl_cnt] = val;
+                                ++dp_tl_cnt;
+                            }
+                        }
+                    }
+                }
             }
             if (fence_in_flight_) {
                 if (pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
@@ -1107,10 +1132,23 @@ public:
                 }
                 fence_in_flight_ = false;
             }
+            // Wait on SteamVR's per-texture timeline semaphore before sampling in dp_pack.frag
+            for (uint32_t k = 0; k < dp_tl_cnt; ++k) {
+                (void)WaitTimelineLocked(dp_tl_sems[k], dp_tl_vals[k], 50'000'000ULL);
+            }
             if (dp_out_.EnsureActive()) {
                 uint32_t fidx = ++dp_frame_index_;
                 cur_meta_l.frame_index = fidx;
                 cur_meta_r.frame_index = fidx;
+                // Use the exact HMD pose SteamVR rendered this layer with (for artifact-free HMD TimeWarp)
+                for (int i = 0; i < 4; ++i) {
+                    cur_meta_l.orientation[i] = dp_layer.pose_rot[i];
+                    cur_meta_r.orientation[i] = dp_layer.pose_rot[i];
+                }
+                for (int i = 0; i < 3; ++i) {
+                    cur_meta_l.position[i] = dp_layer.pose_pos[i];
+                    cur_meta_r.position[i] = dp_layer.pose_pos[i];
+                }
                 if (dp_out_.PresentDirect(cmd_buf_, fence_,
                                           tl_copy.image, tl_copy.format, dp_layer.left_bounds,
                                           tr_copy.image, tr_copy.format, dp_layer.right_bounds,
@@ -1118,6 +1156,11 @@ public:
                                           static_cast<int32_t>(cur_dp_mode),
                                           static_cast<int32_t>(cur_dp_rot))) {
                     fence_in_flight_ = true;
+                    // Hardware DisplayPort FIFO swapchain already paces to 90Hz VSync:
+                    // skip software VSync sleep in PostPresent() so we don't double-wait!
+                    std::lock_guard<std::mutex> rlk(read_mu_);
+                    queued_this_present_ = true;
+                    hold_until_read_ = false;
                 }
             }
             return;

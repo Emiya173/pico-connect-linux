@@ -732,6 +732,8 @@ impl PeerSession {
         let now = tokio::time::Instant::now();
         let mut keepalive_tick =
             tokio::time::interval_at(now + Duration::from_secs(5), Duration::from_secs(5));
+        let mut usb_retry_tick =
+            tokio::time::interval_at(now + Duration::from_millis(400), Duration::from_millis(800));
         let mut clocksync_tick =
             tokio::time::interval_at(now + Duration::from_secs(3), Duration::from_secs(3));
         let mut clock_seq: u32 = 1;
@@ -859,6 +861,12 @@ impl PeerSession {
                         Err(broadcast::error::RecvError::Closed) => {
                             pch_input_rx = None;
                         }
+                    }
+                }
+                _ = usb_retry_tick.tick(), if initiate_handshake && !self.peer_connected && self.sender.is_usb() => {
+                    debug!(peer = %self.sender.peer_addr(), "retrying ConnectPeerServiceReq on USB CSP link");
+                    if self.send_connect_peer_service_req().await.is_err() {
+                        break;
                     }
                 }
                 _ = keepalive_tick.tick() => {
@@ -1556,7 +1564,18 @@ impl PeerSession {
                     }
                     streaming_cmd::KEEP_ALIVE => {
                         let ka = KeepAliveReq::decode(req.body.as_slice())?;
-                        trace!(ts = ka.timestamp, "KeepAliveReq");
+                        if !self.peer_connected && self.sender.is_usb() {
+                            debug!(
+                                peer = %self.sender.peer_addr(),
+                                req_id = req.request_id,
+                                hmd_service_id = %ka.service_id,
+                                hmd_conn_id = %ka.connection_id,
+                                hmd_ver = %ka.service_version,
+                                "KeepAliveReq on USB before ConnectPeerServiceResp"
+                            );
+                        } else {
+                            trace!(ts = ka.timestamp, "KeepAliveReq");
+                        }
                         let resp = KeepAliveResp {
                             timestamp: ka.timestamp,
                             service_id: self.cfg.service_id.clone(),

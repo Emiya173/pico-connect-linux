@@ -4,7 +4,8 @@
 //! `ps_service::ServiceDetectorImpl::StartUsbServer()` in PICO Connect v20.6.7.8:
 //! - Vendor 0x2D40 (PICO): PIDs 0x00B4..=0x00B7, 0x00C0..=0x00CB, 0x00CD..=0x00D8
 //! - Vendor 0x05C6 (Qualcomm): PIDs 0x9101, 0x9102
-//! - Vendor-specific interface (subclass 0xFF, protocol 0xFF) with bulk IN/OUT endpoints.
+//! - Vendor-specific CSP interface (class 0xFF, subclass 0xFF, protocol 0x00; fallback 0xFF)
+//!   with bulk IN/OUT endpoints.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -138,11 +139,15 @@ fn open_pico_usb_bulk(
     let device = dev_info.open()?;
     let config = device.active_configuration()?;
 
-    // Find vendor-specific interface (subclass 0xFF, protocol 0xFF) with bulk IN & OUT
+    // Find vendor-specific CSP interface (official 30-entry table: class=0xFF, subclass=0xFF, protocol=0x00;
+    // also accept protocol=0xFF for legacy firmware compatibility) with bulk IN & OUT endpoints.
     let mut chosen = None;
     for iface in config.interfaces() {
         for alt in iface.alt_settings() {
-            if alt.subclass() == 0xFF && alt.protocol() == 0xFF {
+            if alt.class() == 0xFF
+                && alt.subclass() == 0xFF
+                && (alt.protocol() == 0x00 || alt.protocol() == 0xFF)
+            {
                 let mut ep_in = None;
                 let mut ep_out = None;
                 for ep in alt.endpoints() {
@@ -165,9 +170,16 @@ fn open_pico_usb_bulk(
     }
 
     let (iface_num, ep_in, ep_out) =
-        chosen.ok_or_else(|| anyhow::anyhow!("no PICO bulk interface (ff/ff) found"))?;
+        chosen.ok_or_else(|| anyhow::anyhow!("no PICO CSP bulk interface (ff/ff/00) found"))?;
 
     let interface = device.claim_interface(iface_num)?;
+    info!(
+        device = %label,
+        iface = iface_num,
+        ep_in = format_args!("0x{:02x}", ep_in),
+        ep_out = format_args!("0x{:02x}", ep_out),
+        "claimed PICO USB CSP interface"
+    );
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<TransportPacket>(256);
     let (video_tx, mut video_rx) = mpsc::channel::<TransportPacket>(8);
     let (in_tx, in_rx) = mpsc::channel::<TransportPacket>(256);
@@ -211,7 +223,7 @@ fn open_pico_usb_bulk(
                 c = iface_out.bulk_out(ep_out, frame_buf.to_vec()) => c,
             };
             if let Err(e) = comp.status {
-                debug!(device = %label_out, "USB bulk OUT stopped: {e}");
+                debug!(device = %label_out, ch = pkt.channel, "USB bulk OUT stopped: {e}");
                 break;
             }
         }
