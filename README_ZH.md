@@ -2,27 +2,32 @@
 
 [English](README.md) | **简体中文**
 
-**主要面向 PICO Space Pro 进行 Linux（NixOS 友好）原生适配**的 **PICO Connect（PICO 互联）v20.6.7.8** 开源协议服务端（同时兼容其他支持 PICO 互联协议的 PICO 头显）。提供完整串流服务端协议、SteamVR Linux 原生 Direct-Mode 采集驱动、无手柄 31 骨骼手部追踪透传、内置 **VRCFaceTracking (VRCFT)** Unified Expressions v2 引擎、Wayland/KDE 边缘跨屏键鼠联动与原生虚拟显示器，以及中英双语 `eframe`/`egui` 图形控制面板。
+**主要面向 PICO Space Pro 进行 Linux（NixOS 友好）原生适配**的 **PICO Connect（PICO 互联）v20.6.7.8** 开源协议服务端（同时兼容其他支持 PICO 互联协议的 PICO 头显）。提供完整串流服务端协议、**DisplayPort 1.4 + DSC 无损 DP-VR 直连模式**（经 Wayland DRM Lease / Vulkan `VK_KHR_display` 直出 `5176×2804@90Hz`）、SteamVR Linux 原生 Direct-Mode 采集驱动（支持动态 6xxx+ 超采样）、手柄 ↔ 31 骨骼裸手追踪无缝切换、内置 **VRCFaceTracking (VRCFT)** Unified Expressions v2 引擎、Wayland/KDE 边缘跨屏键鼠联动与原生虚拟显示器，以及中英双语 `eframe`/`egui` 图形控制面板。
 
-基于对官方 `PICOConnect-v20.6.7.8` 桌面端的协议分析还原，完整覆盖以下能力：
+基于对官方 `PICOConnect-v20.6.7.8` 桌面端的协议与 Shader 逆向分析还原，完整覆盖以下能力：
 
 - **传输层与多路复用**：TCP + 纯 Rust（`nusb`）USB Bulk（覆盖全部 30 组 PICO VID/PID）、10 字节帧头（`[0x4A, 0xA4]` + CRC16）、控制/视频优先级队列与 17 字节重连握手包
 - **局域网发现**：UDP 广播（`61375` / `61537` / `61735`，密钥 `PicoStreamingServiceDiscoveryBroadcast000`）+ mDNS（`_picoxrss2._tcp.local.`）
 - **完整 RPC 协议栈**：全部 26 个 `.proto` 编译生成，完整处理 Channel 0（`StreamingServer`）、Switch 通道（`PICOConnect` / `EventServer`）、KeepAlive 与 NTP 风格 `ClockSync`
+- **DP-VR 无损直连模式（DisplayPort 1.4 + DSC）** *（实验性：基于官方协议与 DXBC Shader 完整复刻，待实机联调验证）*：
+  - 零视频编码通道（`video_streams = []`，锁定 90 Hz，自动关闭 ASW）；USB 2.0（480 Mbps）即可稳定承载 6DoF/眼追/手追/面捕与双向音频（<10 Mbps），把 Type-C 全部 4 条高速通道留给 DP 1.4 HBR3 + DSC
+  - 零外部依赖的 Wayland `wp_drm_lease_v1`（支持多 GPU / KDE Plasma 6 KWin）+ `VK_EXT_acquire_drm_display`，并支持纯 Vulkan `VK_KHR_display` 回退；通过 EDID 自动识别 PICO 厂商 ID（`PIR` / `0x3241`）或 `5176×2804` 模式（支持 `PICO_DP_CONNECTOR` 指定端口）
+  - 完整复刻官方 3 档 DP 清晰度：**Mode 1** `2800×2588`（1:1 线性）、**Mode 2** `4200×3882`（固定注视点 AADT）、**Mode 3** `5600×5176`（眼追动态 ET-AADT），内置 4 档单眼旋转校准与 Linear→sRGB OETF 转换
+  - 逐比特复刻 **4 行 457-bit/眼 帧内元数据 Shader**（`0xAA` 同步头 + `frame_index / fov[4] / orientation[4] / position[3] / gaze[2]` + 奇校验），精准绘制于 `5176×2804` 第 `0` 行与第 `2803` 行
 - **画质与串流参数对齐（v20.6.7.8）**：
-  - 编码格式：**H.264 / AVC**（最高 **1000 Mbps**）、**H.265 / HEVC**（最高 **600 Mbps**，支持 **10-bit**）、**AV1**（最高 **600 Mbps**）
+  - 编码格式：**H.264 / AVC**（最高 **1000 Mbps**，自动 4096 编码上限保护）、**H.265 / HEVC**（最高 **600 Mbps**，支持 **10-bit**）、**AV1**（最高 **600 Mbps**）
   - 编码后端：NVIDIA **NVENC**、**VA-API** 及硬件失败自动回退 CPU 软编（`libx264` / `libx265` / `libsvtav1`）
-  - 官方 8 档 VR 单眼分辨率预设（`Smooth 1440²` → `Legend+ 3456²`），支持热生效 **SSW / ASW 补帧**、**超分辨率**、**锐化**、**Gamma**、**色彩模式**、**动态码率**、**帧缓冲** 与 **头显性能面板**
+  - 官方 8 档 VR 单眼分辨率预设（`Smooth 1728²` → `Legend+ 5184²`，另含 `DP Max 5600×5176` 与最高 `8192×8192` 自定义），支持热生效 **SSW / ASW 补帧**、**超分辨率**、**锐化**、**Gamma**、**色彩模式**、**动态码率**、**帧缓冲** 与 **头显性能面板**
 - **桌面串流、KDE 原生虚拟屏与 Wayland 键鼠跨屏联动 (PCH)**：
   - 多屏检测与 **双向** 显示器坐标同步（KDE Wayland `kscreen-doctor` / X11 `xrandr`）
   - KDE Plasma 6 Wayland **原生虚拟显示器**：基于 `org.freedesktop.portal.ScreenCast`（`SourceType::Virtual`），零虚拟显卡模块直通 PipeWire → NVENC/VA-API 统一编码管线
   - Wayland/KDE **边缘跨屏键鼠联动 (PCH)**：基于 `org.freedesktop.portal.InputCapture` v2 + `reis`（EIS），物理鼠标滑出所选桌面边缘即无缝切入头显并转发完整键鼠输入（滑回边缘或按 `ScrollLock` 返回桌面）
   - `/dev/uinput` 虚拟输入注入 + PipeWire 48kHz 双向音频（头显麦克风独立输出至虚拟 `PICO_Headset_Mic` Null Sink，杜绝声学回环）
 - **SteamVR Linux 原生 Direct-Mode 采集驱动**（`steamvr-driver/driver_pico_linux.so`）：
-  - 采用 OpenVR 2.x Linux Direct-Mode API（`IVRDriverDirectModeComponent_009` + `IVRIPCResourceManagerClient_003` + `VK_KHR_external_memory_fd` + `VkMemoryDedicatedAllocateInfo`），内置 `vkCmdBlitImage` RGBA8 Resolve 支持 HDR（`R16G16B16A16_SFLOAT`）、UV 裁剪/翻转与单图 SBS
+  - 采用 OpenVR 2.x Linux Direct-Mode API（`IVRDriverDirectModeComponent_009` + `IVRIPCResourceManagerClient_003` + `VK_KHR_external_memory_fd` + `VkMemoryDedicatedAllocateInfo`），支持动态单眼渲染分辨率、256 MiB 共享内存 + GPU `vkCmdBlitImage` 缩放（完整兼容 6xxx+ SteamVR 超采样）、HDR（`R16G16B16A16_SFLOAT`）、UV 裁剪/翻转与单图 SBS
   - 无需注入全局 Vulkan Implicit Layer，兼容 NixOS Steam `bwrap` / `uu-netns` 沙箱与 NVIDIA RTX 显卡（同时保留 `libpico_vulkan_layer.so` 作为可选兼容层）
   - 实时向 `vrserver` 推送头显 + 左右手柄 6DoF 位姿、输入、FOV/IPD/刷新率，并回传手柄震动（`ControllerVibrationEvent`）
-  - **完整手部追踪透传（PICO Space Pro 无手柄开箱即用）**：实时解码 26 个 OpenXR 手部关节（`HandJointLocationsEvent`）并转换为 SteamVR **31 骨骼手势输入**（`/input/skeleton/left` & `/input/skeleton/right`，对齐 Valve `vr_glove_*_model_slim.glb` 骨骼轴向）；无物理手柄时自动回退为裸手控制器交互（瞄准射线 6DoF 位姿、食指捏合 → Trigger、握拳/中指捏合 → Grip、无名指捏合 → A/X、小指捏合 → 菜单/SteamVR 仪表盘）
+  - **完整手部追踪透传与手柄无缝切换（PICO Space Pro 开箱即用）**：实时解码 26 个 OpenXR 手部关节（`HandJointLocationsEvent`）并转换为 SteamVR **31 骨骼手势输入**（`/input/skeleton/left` & `/input/skeleton/right`，对齐 Valve `vr_glove_*_model_slim.glb` 骨骼轴向）；支持手柄位姿超时自动失效，放下手柄自动切裸手、拿起手柄瞬间切回手柄（瞄准射线 6DoF 位姿、食指捏合 → Trigger、握拳/中指捏合 → Grip、无名指捏合 → A/X、小指捏合 → 菜单/SteamVR 仪表盘）
 - **内置 VRCFaceTracking (VRCFT) + 眼动追踪**：
   - 完整控制头显面捕模式（Mode 1=52 红外 / Mode 2=20 唇动 / Mode 3=72 混合 / Mode 4=Viseme）、眼追（含 2D 注视点）与裸手追踪
   - **内置 VRCFT 直出模式（默认）**：无需额外安装 VRCFaceTracking，直接输出完整 **Unified Expressions v2**（`/avatar/parameters/FT/v2/...`）+ VRChat 原生眼追（`/tracking/eye/...`）+ **OSCQuery HTTP/mDNS**（`_oscjson._tcp.local.`）自动发现
@@ -71,12 +76,15 @@ nix develop -c cargo run --release --bin pico-connect-gui
 # 一键安装并注册 SteamVR Direct-Mode 驱动
 ./target/release/pico-connect-linux --install-steamvr
 
-# 启动服务端（默认自动开启面捕 Mode 3 + 眼追 + 内置 VRCFT OSC 127.0.0.1:9000）
+# 启动串流服务端（默认自动开启面捕 Mode 3 + 眼追 + 内置 VRCFT OSC 127.0.0.1:9000）
 ./target/release/pico-connect-linux \
   --name "My-NixOS-PC" \
   --codec h265 \
   --encoder nvenc \
-  --vr-width 2160 --vr-height 2160 --vr-fps 90 --vr-bitrate 150000
+  --vr-width 2592 --vr-height 2592 --vr-fps 90 --vr-bitrate 150000
+
+# 或启动无损 DP-VR 直连模式（Wayland DRM Lease / Vulkan 直出 5176×2804@90Hz，需 DP 1.4+DSC + USB）
+./target/release/pico-connect-linux --dpvr --dpvr-clarity 3 --dpvr-rotation 0
 
 # 取消注册 SteamVR 驱动
 ./target/release/pico-connect-linux --unregister-steamvr
@@ -98,6 +106,9 @@ pico-connect-linux/
 ├── proto/                            # 26 个协议 .proto 定义（PICO Connect v20.6.7.8）
 ├── steamvr-driver/
 │   ├── driver_pico_linux.cpp         # OpenVR 驱动 + Linux Direct Mode (IVRDriverDirectModeComponent_009)
+│   ├── dp_direct_output.h            # Wayland wp_drm_lease_v1 + Vulkan VK_KHR_display DP-VR 直出管线
+│   ├── dp_shaders_spv.h              # 编译后的 SPIR-V 着色器（AADT/ET-AADT 打包 + 457-bit 帧内元数据）
+│   ├── shaders/                      # GLSL 源码（dp_fullscreen.vert, dp_pack.frag, dp_metadata.frag）
 │   ├── vk_capture_layer.cpp          # 可选旧版 Vulkan Implicit Layer 回退采集器
 │   └── build.sh                      # 驱动一键编译脚本
 ├── src/

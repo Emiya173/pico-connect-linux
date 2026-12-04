@@ -1,5 +1,5 @@
 {
-  description = "PICO Connect Linux protocol reimplementation (Desktop, SteamVR, Face Tracking & GUI)";
+  description = "Open-source PICO Connect (v20.6.7) for Linux — primarily built for PICO Space Pro (DP-VR Direct Mode, SteamVR, Hand/Face/Eye Tracking, Wayland PCH & GUI)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";

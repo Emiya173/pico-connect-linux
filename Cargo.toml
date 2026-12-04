@@ -3,7 +3,7 @@ name = "pico-connect-linux"
 version = "0.2.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
-description = "Linux reimplementation of PICO Connect (v20.6.7) Desktop, SteamVR Direct-Mode, Hand/Face/Eye Tracking & GUI — primarily built for PICO Space Pro on Linux"
+description = "Open-source PICO Connect (v20.6.7) for Linux — primarily built for PICO Space Pro (DP-VR Direct Mode, SteamVR, Hand/Face/Eye Tracking, Wayland PCH & GUI)"
 
 [[bin]]
 name = "pico-connect-linux"
