@@ -69,8 +69,8 @@ struct Args {
     #[arg(long, default_value = "Windows")]
     os_type: String,
 
-    /// TCP service port to bind (0 = OS ephemeral port, advertised via UDP broadcast + mDNS)
-    #[arg(long, default_value_t = 0)]
+    /// TCP service port to bind (default 56137 for firewall rules; 0 = OS ephemeral port)
+    #[arg(long, default_value_t = 56137)]
     port: u16,
 
     /// Video codec

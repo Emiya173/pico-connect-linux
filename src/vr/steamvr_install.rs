@@ -84,12 +84,20 @@ pub fn write_driver_display_config(eye_width: u32, eye_height: u32, fps: u32) ->
     write_driver_full_config(eye_width, eye_height, fps, 0, 0)
 }
 
-/// Locate pre-built C++ driver `.so` next to current executable or in `./steamvr-driver/build/`.
+/// Locate pre-built C++ driver `.so` via `PICO_CONNECT_DRIVER_DIR`, Nix package `share/`/`lib/`,
+/// next to current executable, or in `./steamvr-driver/build/`.
 pub fn find_built_so(filename: &str) -> Option<PathBuf> {
     let mut candidates = Vec::new();
+    if let Ok(env_dir) = std::env::var("PICO_CONNECT_DRIVER_DIR") {
+        if !env_dir.is_empty() {
+            candidates.push(PathBuf::from(env_dir).join(filename));
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join(filename));
+            candidates.push(dir.join("../share/pico-connect-linux").join(filename));
+            candidates.push(dir.join("../lib/pico-connect-linux").join(filename));
             candidates.push(dir.join("../steamvr-driver/build").join(filename));
             candidates.push(dir.join("../../steamvr-driver/build").join(filename));
         }
@@ -97,6 +105,18 @@ pub fn find_built_so(filename: &str) -> Option<PathBuf> {
     candidates.push(PathBuf::from("steamvr-driver/build").join(filename));
     candidates.push(pico_data_dir().join(filename));
     candidates.into_iter().find(|p| p.exists())
+}
+
+/// Copy a `.so` file (which may come from a read-only `/nix/store` path) into a writable destination.
+fn copy_writable_so(src: &Path, dst: &Path) -> Result<()> {
+    let _ = fs::remove_file(dst);
+    fs::copy(src, dst).with_context(|| format!("copying {}", src.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o755));
+    }
+    Ok(())
 }
 
 pub fn inspect_steamvr_status() -> SteamVrStatus {
@@ -153,8 +173,7 @@ pub fn install_and_register_steamvr(install_vk_layer: bool) -> Result<String> {
     let src_driver = find_built_so("driver_pico_linux.so").ok_or_else(|| {
         anyhow::anyhow!("driver_pico_linux.so not found; run `./steamvr-driver/build.sh` first")
     })?;
-    fs::copy(&src_driver, bin_dir.join("driver_pico_linux.so"))
-        .with_context(|| format!("copying {}", src_driver.display()))?;
+    copy_writable_so(&src_driver, &bin_dir.join("driver_pico_linux.so"))?;
 
     // Write driver.vrdrivermanifest
     fs::write(
@@ -195,7 +214,7 @@ pub fn install_and_register_steamvr(install_vk_layer: bool) -> Result<String> {
     if install_vk_layer {
         if let Some(src_layer) = find_built_so("libpico_vulkan_layer.so") {
             let dst_so = installed_vk_layer_so();
-            fs::copy(&src_layer, &dst_so)?;
+            copy_writable_so(&src_layer, &dst_so)?;
             let json_path = installed_vk_layer_json();
             if let Some(p) = json_path.parent() {
                 fs::create_dir_all(p)?;

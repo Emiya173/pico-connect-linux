@@ -409,7 +409,10 @@ pub struct PeerSession {
     vr_driver_height: u32,
     vr_driver_fps: u32,
     vr_config_dirty: bool,
+    /// Stage 1: Channel 0 `ConnectPeerService` discovery/standby link is active.
     peer_connected: bool,
+    /// Stage 2: Headset actually connected via `ConnectToExternalDeviceRequest` (or active stream).
+    app_connected: bool,
 }
 
 impl PeerSession {
@@ -462,6 +465,7 @@ impl PeerSession {
             vr_driver_fps: vr_fps,
             vr_config_dirty: false,
             peer_connected: false,
+            app_connected: false,
         }
     }
 
@@ -499,6 +503,9 @@ impl PeerSession {
     }
 
     fn update_connected_status(&self) {
+        if !self.app_connected {
+            return;
+        }
         if let Some(st) = &self.status {
             if let Ok(mut guard) = st.write() {
                 let (hmd_name, hmd_os) = self
@@ -515,6 +522,16 @@ impl PeerSession {
                     desktop_streaming: !self.active_desktop.is_empty(),
                     vr_streaming: self.active_vr.is_some(),
                 });
+            }
+        }
+    }
+
+    fn clear_connected_status(&self) {
+        if let Some(st) = &self.status {
+            if let Ok(mut guard) = st.write() {
+                if guard.connected_peer.as_ref().map(|p| p.session_id) == Some(self.session_id) {
+                    guard.connected_peer = None;
+                }
             }
         }
     }
@@ -972,7 +989,13 @@ impl PeerSession {
             channel_id: ch as i32,
         };
         let msg = make_event_message(event_types::ALLOCATE_SWITCH_CHANNEL, &ev);
-        let wire = encode_notify_proto(streaming_cmd::PROCESS_SERVICE_NOTIFY, &msg);
+        // Official `StreamingServiceExternal::NotifyConnectionRequest -> ProcessAllocateSwitchChannelReq`
+        // expects `AllocateSwitchChannelEvent` over `PROCESS_SERVICE_REQUEST` (cmd_id = 201).
+        let wire = encode_request_proto(
+            streaming_cmd::PROCESS_SERVICE_REQUEST,
+            self.alloc_req_id(),
+            &msg,
+        );
         if let Err(e) = self.sender.send(CHANNEL_RPC_MAIN, wire).await {
             self.switch_channel = None;
             self.channel_roles.remove(&ch);
@@ -980,6 +1003,45 @@ impl PeerSession {
         }
         info!(channel = ch, "allocated PICOConnect switch channel");
         Ok(ch)
+    }
+
+    fn handle_channel0_service_event(&mut self, em: &EventMessage) -> anyhow::Result<()> {
+        let etype = String::from_utf8_lossy(&em.event_type);
+        match etype.as_ref() {
+            event_types::ALLOCATE_SWITCH_CHANNEL | "AllocateSwitchChannelEvent" => {
+                let ev = AllocateSwitchChannelEvent::decode(em.contents.as_slice())?;
+                info!(
+                    switch_type = %ev.switch_type,
+                    channel = ev.channel_id,
+                    "HMD allocated switch channel"
+                );
+                let is_pico_connect = ev.switch_type.eq_ignore_ascii_case(event_types::SWITCH_TYPE_PICO_CONNECT)
+                    || ev.switch_type.eq_ignore_ascii_case("pico_connect");
+                if is_pico_connect && ev.channel_id > 0 && ev.channel_id < 254 {
+                    let ch = ev.channel_id as u8;
+                    self.switch_channel = Some(ch);
+                    self.channel_roles
+                        .insert(ch, ChannelRole::PicoConnectSwitch);
+                }
+            }
+            event_types::RELEASE_SWITCH_CHANNEL | "ReleaseSwitchChannelEvent" => {
+                let ev = ReleaseSwitchChannelEvent::decode(em.contents.as_slice())?;
+                info!(
+                    switch_type = %ev.switch_type,
+                    channel = ev.channel_id,
+                    "HMD released switch channel"
+                );
+                if ev.channel_id > 0 && ev.channel_id < 254 {
+                    let ch = ev.channel_id as u8;
+                    if self.switch_channel == Some(ch) {
+                        self.switch_channel = None;
+                        self.channel_roles.remove(&ch);
+                    }
+                }
+            }
+            other => debug!(event_type = %other, "unhandled Channel 0 service event"),
+        }
+        Ok(())
     }
 
     async fn send_switch_notify<M: Message>(
@@ -1047,22 +1109,39 @@ impl PeerSession {
                 match req.cmd_id {
                     streaming_cmd::CONNECT_PEER_SERVICE => {
                         let c = ConnectPeerServiceReq::decode(req.body.as_slice())?;
+                        let is_other_pc = c
+                            .service_info
+                            .as_ref()
+                            .is_some_and(|s| s.service_type == StreamingServiceType::KStreamingServiceMrExternal as i32);
                         info!(
                             hmd = ?c.device_info.as_ref().map(|d| &d.device_name),
                             os = ?c.device_info.as_ref().map(|d| &d.device_os_type),
                             conn_id = %c.connection_id,
-                            "HMD ConnectPeerServiceReq"
+                            is_other_pc,
+                            "Peer ConnectPeerServiceReq"
                         );
+                        if is_other_pc {
+                            debug!(peer = %self.sender.peer_addr(), "ignoring ConnectPeerServiceReq from another PC host");
+                            let resp = ConnectPeerServiceResp {
+                                result: err_result(-1, "peer is external PC host"),
+                                device_info: Some(self.cfg.local_device_info()),
+                                service_info: Some(self.cfg.local_service_info()),
+                                connection_id: self.connection_id.clone(),
+                                telemetry_trace_id: c.telemetry_trace_id,
+                            };
+                            let wire = encode_response_proto(req.request_id, 0, &resp);
+                            let _ = self.sender.send(CHANNEL_RPC_MAIN, wire).await;
+                            return Ok(());
+                        }
                         self.hmd_device_info = c.device_info;
                         if !c.connection_id.is_empty() {
                             self.connection_id = c.connection_id.clone();
                         }
                         self.peer_connected = true;
-                        self.update_connected_status();
                         push_runtime_log(
                             &self.status,
                             format!(
-                                "HMD connected: {} ({})",
+                                "HMD discovered & ready (waiting for Connect): {} ({})",
                                 self.hmd_device_info
                                     .as_ref()
                                     .map(|d| d.device_name.as_str())
@@ -1091,7 +1170,6 @@ impl PeerSession {
                             device_version: c.service_version,
                         });
                         self.peer_connected = true;
-                        self.update_connected_status();
                         let resp = CompatibleConnectPeerServiceResp {
                             result: ok_result(),
                             service_id: self.cfg.service_id.clone(),
@@ -1115,8 +1193,11 @@ impl PeerSession {
                         };
                         let wire = encode_response_proto(req.request_id, 0, &resp);
                         self.sender.send(CHANNEL_RPC_MAIN, wire).await?;
+                        self.peer_connected = false;
+                        self.app_connected = false;
                         self.stop_desktop_streaming();
                         self.stop_vr_streaming();
+                        self.clear_connected_status();
                     }
                     streaming_cmd::KEEP_ALIVE => {
                         let ka = KeepAliveReq::decode(req.body.as_slice())?;
@@ -1145,8 +1226,7 @@ impl PeerSession {
                     }
                     streaming_cmd::PROCESS_SERVICE_REQUEST => {
                         let em = EventMessage::decode(req.body.as_slice())?;
-                        let etype = String::from_utf8_lossy(&em.event_type);
-                        debug!(event_type = %etype, "Channel 0 ProcessServiceRequest");
+                        self.handle_channel0_service_event(&em)?;
                         let empty = EventMessage::default();
                         let wire = encode_response_proto(req.request_id, 0, &empty);
                         self.sender.send(CHANNEL_RPC_MAIN, wire).await?;
@@ -1188,17 +1268,28 @@ impl PeerSession {
                 // Check if this is ConnectPeerServiceResp or ClockSyncResp
                 if let Ok(c) = ConnectPeerServiceResp::decode(resp.body.as_slice()) {
                     if c.device_info.is_some() && !self.peer_connected {
+                        let is_other_pc = c
+                            .service_info
+                            .as_ref()
+                            .is_some_and(|s| s.service_type == StreamingServiceType::KStreamingServiceMrExternal as i32);
+                        if is_other_pc {
+                            debug!(
+                                peer = %self.sender.peer_addr(),
+                                name = ?c.device_info.as_ref().map(|d| &d.device_name),
+                                "ignoring ConnectPeerServiceResp from another PC host"
+                            );
+                            return Ok(());
+                        }
                         info!(
                             hmd = ?c.device_info.as_ref().map(|d| &d.device_name),
-                            "ConnectPeerServiceResp accepted"
+                            "ConnectPeerServiceResp accepted (standby discovery link ready)"
                         );
                         self.hmd_device_info = c.device_info;
                         self.peer_connected = true;
-                        self.update_connected_status();
                         push_runtime_log(
                             &self.status,
                             format!(
-                                "HMD connection confirmed: {} ({})",
+                                "HMD discovered & ready (waiting for Connect): {} ({})",
                                 self.hmd_device_info
                                     .as_ref()
                                     .map(|d| d.device_name.as_str())
@@ -1222,42 +1313,7 @@ impl PeerSession {
             RpcMessage::Notify { cmd_id, body } => match cmd_id {
                 streaming_cmd::PROCESS_SERVICE_NOTIFY => {
                     let em = EventMessage::decode(body.as_ref())?;
-                    let etype = String::from_utf8_lossy(&em.event_type);
-                    match etype.as_ref() {
-                        event_types::ALLOCATE_SWITCH_CHANNEL => {
-                            let ev = AllocateSwitchChannelEvent::decode(em.contents.as_slice())?;
-                            info!(
-                                switch_type = %ev.switch_type,
-                                channel = ev.channel_id,
-                                "HMD allocated switch channel"
-                            );
-                            if ev.switch_type == event_types::SWITCH_TYPE_PICO_CONNECT
-                                && ev.channel_id > 0
-                                && ev.channel_id < 254
-                            {
-                                let ch = ev.channel_id as u8;
-                                self.switch_channel = Some(ch);
-                                self.channel_roles
-                                    .insert(ch, ChannelRole::PicoConnectSwitch);
-                            }
-                        }
-                        event_types::RELEASE_SWITCH_CHANNEL => {
-                            let ev = ReleaseSwitchChannelEvent::decode(em.contents.as_slice())?;
-                            info!(
-                                switch_type = %ev.switch_type,
-                                channel = ev.channel_id,
-                                "HMD released switch channel"
-                            );
-                            if ev.channel_id > 0 && ev.channel_id < 254 {
-                                let ch = ev.channel_id as u8;
-                                if self.switch_channel == Some(ch) {
-                                    self.switch_channel = None;
-                                    self.channel_roles.remove(&ch);
-                                }
-                            }
-                        }
-                        other => debug!(event_type = %other, "unhandled Channel 0 notify"),
-                    }
+                    self.handle_channel0_service_event(&em)?;
                 }
                 streaming_cmd::COMPATIBLE_PROCESS_SERVICE_EVENT => {
                     let ev = CompatibleServiceEventNotify::decode(body.as_ref())?;
@@ -1361,6 +1417,19 @@ impl PeerSession {
                 if req.hmd_device_info.is_some() {
                     self.hmd_device_info = req.hmd_device_info;
                 }
+                self.app_connected = true;
+                self.update_connected_status();
+                push_runtime_log(
+                    &self.status,
+                    format!(
+                        "HMD connected: {} ({})",
+                        self.hmd_device_info
+                            .as_ref()
+                            .map(|d| d.device_name.as_str())
+                            .unwrap_or("PICO HMD"),
+                        self.sender.peer_addr()
+                    ),
+                );
                 let resp = ConnectToExternalDeviceResponse {
                     result: ok_result(),
                     hmd_device_info: self.hmd_device_info.clone(),
@@ -1380,8 +1449,21 @@ impl PeerSession {
             event_types::DISCONNECT_FROM_PEER_DEVICE_REQ => {
                 let req = DisconnectFromPeerDeviceRequest::decode(em.contents.as_slice())?;
                 info!(reason = ?req.reason, "DisconnectFromPeerDeviceRequest");
+                self.app_connected = false;
                 self.stop_desktop_streaming();
                 self.stop_vr_streaming();
+                self.clear_connected_status();
+                push_runtime_log(
+                    &self.status,
+                    format!(
+                        "HMD disconnected from session: {} ({})",
+                        self.hmd_device_info
+                            .as_ref()
+                            .map(|d| d.device_name.as_str())
+                            .unwrap_or("PICO HMD"),
+                        self.sender.peer_addr()
+                    ),
+                );
                 let resp = DisconnectFromPeerDeviceResponse {
                     result: ok_result(),
                     hmd_device_info: self.hmd_device_info.clone(),
@@ -2240,6 +2322,7 @@ impl PeerSession {
         }
         self.activate_pending_audio(pending_audio);
 
+        self.app_connected = true;
         self.update_connected_status();
         push_runtime_log(&self.status, "Desktop streaming started");
         Ok(applied_params)
@@ -2335,6 +2418,7 @@ impl PeerSession {
                 stop_tx,
                 channels: owned_channels,
             });
+            self.app_connected = true;
             self.update_connected_status();
             push_runtime_log(
                 &self.status,
@@ -2542,6 +2626,7 @@ impl PeerSession {
             stop_tx,
             channels: owned_channels,
         });
+        self.app_connected = true;
         self.update_connected_status();
         push_runtime_log(
             &self.status,
@@ -2663,7 +2748,7 @@ impl PeerSession {
             if self.active_desktop.is_empty() && self.active_vr.is_none() {
                 self.stop_audio_streams();
             }
-            if self.peer_connected {
+            if self.app_connected {
                 self.update_connected_status();
             }
         }
@@ -2680,7 +2765,7 @@ impl PeerSession {
             if self.active_vr.is_none() {
                 self.stop_audio_streams();
             }
-            if self.peer_connected {
+            if self.app_connected {
                 self.update_connected_status();
             }
         }
@@ -2697,7 +2782,7 @@ impl PeerSession {
             if self.active_desktop.is_empty() {
                 self.stop_audio_streams();
             }
-            if self.peer_connected {
+            if self.app_connected {
                 self.update_connected_status();
             }
         }

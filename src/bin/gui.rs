@@ -137,7 +137,7 @@ impl PicoGuiApp {
             rt,
             lang: Lang::detect_default(),
             cfg,
-            bind_port: 0,
+            bind_port: 56137,
             enable_usb: true,
             osc_target_input,
             manual_ip_input: "192.168.1.100:54321".to_string(),

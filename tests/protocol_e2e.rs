@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use prost::Message;
@@ -29,7 +29,7 @@ use pico_connect_linux::proto::{controller_buttons, event_types, make_event_mess
 use pico_connect_linux::rpc::wire::{
     RpcMessage, decode_rpc, encode_notify_proto, encode_request_proto, event_cmd, streaming_cmd,
 };
-use pico_connect_linux::runtime::TrackingControlCmd;
+use pico_connect_linux::runtime::{RuntimeState, TrackingControlCmd};
 use pico_connect_linux::session::{PeerSession, ServerConfig};
 use pico_connect_linux::transport::CHANNEL_RPC_MAIN;
 use pico_connect_linux::transport::tcp::spawn_tcp_transport;
@@ -43,6 +43,8 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
 
     let vr_hub = VrTrackingHub::new();
     let server_hub = Arc::clone(&vr_hub);
+    let runtime_status = Arc::new(RwLock::new(RuntimeState::default()));
+    let server_status = Arc::clone(&runtime_status);
     let (haptic_tx, haptic_rx) = tokio::sync::broadcast::channel::<ControllerVibrationEvent>(16);
     let (ctrl_tx, ctrl_rx) = tokio::sync::broadcast::channel::<TrackingControlCmd>(16);
 
@@ -84,7 +86,7 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
             cfg,
             sender,
             server_hub,
-            None,
+            Some(server_status),
             Some(haptic_rx),
             Some(ctrl_rx),
             None,
@@ -138,6 +140,17 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
                 assert_eq!(cr.device_info.unwrap().device_name, "Linux-Test-PC");
                 got_connect_resp = true;
             }
+            RpcMessage::Request(req) => {
+                assert_eq!(req.cmd_id, streaming_cmd::PROCESS_SERVICE_REQUEST);
+                let em = EventMessage::decode(req.body.as_slice()).unwrap();
+                assert_eq!(
+                    String::from_utf8_lossy(&em.event_type),
+                    event_types::ALLOCATE_SWITCH_CHANNEL
+                );
+                let alloc = AllocateSwitchChannelEvent::decode(em.contents.as_slice()).unwrap();
+                assert_eq!(alloc.switch_type, "PICOConnect");
+                switch_channel = Some(alloc.channel_id as u8);
+            }
             RpcMessage::Notify { cmd_id, body } => {
                 assert_eq!(cmd_id, streaming_cmd::PROCESS_SERVICE_NOTIFY);
                 let em = EventMessage::decode(body.as_ref()).unwrap();
@@ -154,6 +167,8 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
     }
     assert!(got_connect_resp);
     let sw_ch = switch_channel.expect("switch channel allocated");
+    // Stage 1 (ConnectPeerService discovery standby) must NOT prematurely mark HMD as connected!
+    assert!(runtime_status.read().unwrap().connected_peer.is_none());
 
     // 2. Channel 0: KeepAlive + ClockSync
     hmd_tx
@@ -226,6 +241,8 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
     let em = EventMessage::decode(resp.body.as_slice()).unwrap();
     let pr = ApplyConnectPermissionResponse::decode(em.contents.as_slice()).unwrap();
     assert_eq!(pr.result.unwrap().result_code, 0);
+    // Still in scanning/permission stage — not connected yet!
+    assert!(runtime_status.read().unwrap().connected_peer.is_none());
 
     let conn_ext_em = make_event_message(
         event_types::CONNECT_TO_EXTERNAL_DEVICE_REQ,
@@ -248,6 +265,8 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
         cer.state_type,
         PicoConnectStateType::KPicoConnectStateConnected as i32
     );
+    // Stage 2 (ConnectToExternalDeviceRequest) marks the headset as actually connected!
+    assert!(runtime_status.read().unwrap().connected_peer.is_some());
     // Verify official nested config_json keys (superResolution, bitDepth, sharpenRate, 500M bitrate, PCH)
     let cfg_json: serde_json::Value = serde_json::from_str(&cer.config_json_str).unwrap();
     assert_eq!(cfg_json["game"]["codec"], "hevc");
