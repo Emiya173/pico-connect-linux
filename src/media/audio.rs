@@ -10,6 +10,8 @@
 //!     WITHOUT ever playing out PC speakers (preventing acoustic feedback loops!).
 
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -29,7 +31,7 @@ pub const AUDIO_FRAME_BYTES: usize = 1920;
 /// Spawn desktop audio capture (PC -> HMD speaker) on `channel`.
 pub fn spawn_audio_sender(
     sender: PeerSender,
-    channel: u8,
+    channel: Arc<AtomicU8>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
@@ -52,7 +54,10 @@ pub fn spawn_audio_sender(
 
         match child {
             Ok(mut proc) => {
-                info!(channel, "started PipeWire desktop audio capture (48kHz s16le 2ch)");
+                info!(
+                    channel = channel.load(Ordering::Relaxed),
+                    "started PipeWire desktop audio capture (48kHz s16le 2ch)"
+                );
                 let mut stdout = proc.stdout.take().unwrap();
                 let mut buf = vec![0u8; AUDIO_FRAME_BYTES];
                 loop {
@@ -65,12 +70,16 @@ pub fn spawn_audio_sender(
                         res = stdout.read_exact(&mut buf) => {
                             match res {
                                 Ok(_) => {
-                                    if sender.send(channel, Bytes::copy_from_slice(&buf)).await.is_err() {
+                                    let ch = channel.load(Ordering::Relaxed);
+                                    if sender.send(ch, Bytes::copy_from_slice(&buf)).await.is_err() {
                                         break;
                                     }
                                 }
                                 Err(e) => {
-                                    debug!(channel, "PipeWire audio capture ended: {e}");
+                                    debug!(
+                                        channel = channel.load(Ordering::Relaxed),
+                                        "PipeWire audio capture ended: {e}"
+                                    );
                                     break;
                                 }
                             }
@@ -80,7 +89,10 @@ pub fn spawn_audio_sender(
                 let _ = proc.kill().await;
             }
             Err(e) => {
-                warn!(channel, "pw-cat unavailable ({e}); audio sender idle");
+                warn!(
+                    channel = channel.load(Ordering::Relaxed),
+                    "pw-cat unavailable ({e}); audio sender idle"
+                );
                 while !*stop_rx.borrow() {
                     if stop_rx.changed().await.is_err() {
                         break;

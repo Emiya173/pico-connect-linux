@@ -11,7 +11,8 @@ use pico_connect_linux::proto::ps_rpc::pico_connect::{
     ApplyConnectPermissionRequest, ApplyConnectPermissionResponse, ChangeConfigEvent,
     ChangeHalfFrameRateFlagEvent, ConnectToExternalDeviceRequest, ConnectToExternalDeviceResponse,
     GetSteamVrStateRequest, GetSteamVrStateResponse, InitializeSteamVrDriverRequest,
-    InitializeSteamVrDriverResponse, PchActiveEvent, PchEnableEvent, PicoConnectStateType,
+    InitializeSteamVrDriverResponse, PchActiveEvent, PchEnableEvent, PchRequestEvent,
+    PicoConnectStateType,
     ResetConnectPermissionEvent, SetStreamingSessionParamRequest, StartDisplayDetectRequest,
     StartDisplayDetectResponse, StartDisplayStreamingRequest, StartDisplayStreamingResponse,
     StartSteamVrStreamingRequest, StartSteamVrStreamingResponse, SteamVrState,
@@ -294,6 +295,20 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
     );
     let pr = ApplyConnectPermissionResponse::decode(em.contents.as_slice()).unwrap();
     assert_eq!(pr.result.unwrap().result_code, 0);
+    assert_eq!(pr.app_info.as_ref().unwrap().app_version_code, 10);
+    assert_eq!(pr.app_info.as_ref().unwrap().platform_type, "win32");
+    // Verify official wire config_json_string schema (matches Electron InitializePICOConnectInfoEvent)
+    let cfg_json: serde_json::Value = serde_json::from_str(&pr.config_json_string).unwrap();
+    assert_eq!(cfg_json["game"]["resolution"]["width"], 640);
+    assert_eq!(cfg_json["game"]["resolution"]["height"], 640);
+    assert_eq!(cfg_json["game"]["codec"], "hevc");
+    assert_eq!(cfg_json["game"]["bitDepth"], 10);
+    assert_eq!(cfg_json["game"]["superResolution"], true);
+    assert!((cfg_json["game"]["sharpenRate"].as_f64().unwrap() - 0.80).abs() < 1e-6);
+    assert_eq!(cfg_json["game"]["bitrateMbps"], 500);
+    assert_eq!(cfg_json["game"]["faceTrackingMode"], 3);
+    assert_eq!(cfg_json["connect"]["autoKmReverseControl"], true);
+    assert_eq!(cfg_json["audio"]["output"], "both");
     // Still in scanning/permission stage — not connected yet!
     assert!(runtime_status.read().unwrap().connected_peer.is_none());
 
@@ -319,15 +334,8 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
     );
     // Stage 2 (ConnectToExternalDeviceRequest) marks the headset as actually connected!
     assert!(runtime_status.read().unwrap().connected_peer.is_some());
-    // Verify official nested config_json keys (superResolution, bitDepth, sharpenRate, 500M bitrate, PCH)
-    let cfg_json: serde_json::Value = serde_json::from_str(&cer.config_json_str).unwrap();
-    assert_eq!(cfg_json["game"]["codec"], "hevc");
-    assert_eq!(cfg_json["game"]["bitDepth"], 10);
-    assert_eq!(cfg_json["game"]["superResolution"], true);
-    assert_eq!(cfg_json["game"]["sharpenRate"], 80);
-    assert_eq!(cfg_json["game"]["bitrate"]["ultra"], 500);
-    assert_eq!(cfg_json["general"]["autoKmReverseControl"], true);
-    assert_eq!(cfg_json["lab"]["faceTrackingMode"], 3);
+    let conn_cfg: serde_json::Value = serde_json::from_str(&cer.config_json_str).unwrap();
+    assert!(conn_cfg["virtualDisplays"].is_array());
 
     // 4. Desktop Streaming: StartDisplayDetect + StartDisplayStreaming (RAW EventMessage on switch ch)
     let det_em = make_event_message(
@@ -414,7 +422,7 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
             if let Ok(em) = EventMessage::decode(pkt.payload.as_ref()) {
                 if String::from_utf8_lossy(&em.event_type) == event_types::GET_STEAMVR_STATE_RESP {
                     let sr = GetSteamVrStateResponse::decode(em.contents.as_slice()).unwrap();
-                    assert_eq!(sr.state, SteamVrState::KSteamVrStateConnected as i32);
+                    assert_eq!(sr.state, SteamVrState::KSteamVrStateInstalled as i32);
                     break;
                 }
             }
@@ -600,10 +608,11 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
                 ..Default::default()
             }),
             gaze_data: Some(EyeGazeData2D {
-                left_eye_gaze_x: 0.42,
-                left_eye_gaze_y: 0.58,
-                right_eye_gaze_x: 0.44,
-                right_eye_gaze_y: 0.57,
+                // HMD OpenGL NDC [-1, +1] (Y-up): (-0.16, -0.16) -> UV (0.42, 0.58)
+                left_eye_gaze_x: -0.16,
+                left_eye_gaze_y: -0.16,
+                right_eye_gaze_x: -0.12,
+                right_eye_gaze_y: -0.14,
             }),
         },
     );
@@ -712,6 +721,7 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
     let mut got_asw = false;
     let mut got_cfg_change = false;
     let mut got_pch_enable = false;
+    let mut got_pch_request = false;
     let mut got_pch_active = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while !(got_ft_enable
@@ -720,6 +730,7 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
         && got_asw
         && got_cfg_change
         && got_pch_enable
+        && got_pch_request
         && got_pch_active)
         && tokio::time::Instant::now() < deadline
     {
@@ -736,50 +747,67 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
                 None
             };
             if let Some(em) = decoded_em {
-                    match String::from_utf8_lossy(&em.event_type).as_ref() {
-                        event_types::CHANGE_FACE_TRACKING_STATE => {
-                            let ev =
-                                ChangeFaceTrackingStateEvent::decode(em.contents.as_slice()).unwrap();
-                            assert!(ev.enable_flag);
-                            assert_eq!(ev.facial_simulation_mode, 3);
-                            got_ft_enable = true;
-                        }
-                        event_types::CHANGE_EYE_TRACKING_STATE => {
-                            let ev =
-                                ChangeEyeTrackingStateEvent::decode(em.contents.as_slice()).unwrap();
-                            assert!(ev.enable_flag);
-                            got_et_enable = true;
-                        }
-                        event_types::CONTROLLER_VIBRATION => {
-                            let ev =
-                                ControllerVibrationEvent::decode(em.contents.as_slice()).unwrap();
-                            assert_eq!(ev.side_type, SideType::KSideRight as i32);
-                            assert!((ev.amplitude - 0.85).abs() < 1e-4);
-                            got_haptic = true;
-                        }
-                        event_types::CHANGE_HALF_FRAME_RATE_FLAG => {
-                            let ev =
-                                ChangeHalfFrameRateFlagEvent::decode(em.contents.as_slice()).unwrap();
-                            assert!(ev.half_frame_rate_flag);
-                            got_asw = true;
-                        }
-                        event_types::CHANGE_CONFIG => {
-                            let ev = ChangeConfigEvent::decode(em.contents.as_slice()).unwrap();
-                            assert!(ev.contents.contains("superResolution"));
-                            got_cfg_change = true;
-                        }
-                        event_types::PCH_ENABLE => {
-                            let ev = PchEnableEvent::decode(em.contents.as_slice()).unwrap();
-                            assert!(ev.enable);
-                            got_pch_enable = true;
-                        }
-                        event_types::PCH_ACTIVE => {
-                            let ev = PchActiveEvent::decode(em.contents.as_slice()).unwrap();
-                            assert!(ev.active && ev.show_cursor);
-                            got_pch_active = true;
-                        }
-                        _ => {}
+                match String::from_utf8_lossy(&em.event_type).as_ref() {
+                    event_types::CHANGE_FACE_TRACKING_STATE => {
+                        let ev =
+                            ChangeFaceTrackingStateEvent::decode(em.contents.as_slice()).unwrap();
+                        assert!(ev.enable_flag);
+                        assert_eq!(ev.facial_simulation_mode, 3);
+                        got_ft_enable = true;
                     }
+                    event_types::CHANGE_EYE_TRACKING_STATE => {
+                        let ev =
+                            ChangeEyeTrackingStateEvent::decode(em.contents.as_slice()).unwrap();
+                        assert!(ev.enable_flag);
+                        got_et_enable = true;
+                    }
+                    event_types::CONTROLLER_VIBRATION => {
+                        let ev =
+                            ControllerVibrationEvent::decode(em.contents.as_slice()).unwrap();
+                        assert_eq!(ev.side_type, SideType::KSideRight as i32);
+                        assert!((ev.amplitude - 0.85).abs() < 1e-4);
+                        got_haptic = true;
+                    }
+                    event_types::CHANGE_HALF_FRAME_RATE_FLAG => {
+                        let ev =
+                            ChangeHalfFrameRateFlagEvent::decode(em.contents.as_slice()).unwrap();
+                        assert!(ev.half_frame_rate_flag);
+                        got_asw = true;
+                    }
+                    event_types::CHANGE_CONFIG => {
+                        let ev = ChangeConfigEvent::decode(em.contents.as_slice()).unwrap();
+                        assert!(ev.contents.contains("superResolution"));
+                        got_cfg_change = true;
+                    }
+                    event_types::PCH_ENABLE => {
+                        let ev = PchEnableEvent::decode(em.contents.as_slice()).unwrap();
+                        assert!(ev.enable);
+                        got_pch_enable = true;
+                    }
+                    event_types::PCH_REQUEST => {
+                        let ev = PchRequestEvent::decode(em.contents.as_slice()).unwrap();
+                        assert!(ev.active);
+                        got_pch_request = true;
+                        // Complete the 3-way PCH handshake as HMD (PREPARE -> PCHActiveEvent)
+                        let hmd_ack = make_event_message(
+                            event_types::PCH_ACTIVE,
+                            &PchActiveEvent {
+                                active: true,
+                                show_cursor: false,
+                            },
+                        );
+                        hmd_tx
+                            .send(1, Bytes::from(hmd_ack.encode_to_vec()))
+                            .await
+                            .unwrap();
+                    }
+                    event_types::PCH_ACTIVE => {
+                        let ev = PchActiveEvent::decode(em.contents.as_slice()).unwrap();
+                        assert!(ev.active);
+                        got_pch_active = true;
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -789,6 +817,7 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
     assert!(got_asw, "expected ChangeHalfFrameRateFlagEvent");
     assert!(got_cfg_change, "expected ChangeConfigEvent");
     assert!(got_pch_enable, "expected PCHEnableEvent");
+    assert!(got_pch_request, "expected PCHRequestEvent");
     assert!(got_pch_active, "expected PCHActiveEvent");
 
     // Verify VrTrackingHub state updated for 6DoF, buttons, face & eye tracking

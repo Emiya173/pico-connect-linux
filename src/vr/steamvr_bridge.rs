@@ -24,8 +24,9 @@ use crate::proto::ps_rpc::{ControllerVibrationEvent, SideType};
 use crate::vr::session::{HAND_JOINT_COUNT, HandSnapshot, VrTrackingHub};
 
 pub const BRIDGE_MAGIC: u32 = 0x5049_434F; // "PICO"
-pub const BRIDGE_VERSION: u32 = 4;
+pub const BRIDGE_VERSION: u32 = 5;
 pub const SHM_MAGIC: u32 = 0x5056_4B46; // "PVKF" (PICO Vulkan Frame)
+pub const ENCODED_MAGIC: u32 = 0x5045_4E43; // "PENC" (Zero-copy NVENC encoded eye frame)
 pub const SHM_MAX_W: usize = 16384;
 pub const SHM_MAX_H: usize = 8192;
 /// 256 MiB stereo RGBA8 frame slot (supports up to 5792x5792 per eye raw, plus GPU blit-downscale
@@ -48,6 +49,10 @@ pub fn bridge_socket_path() -> PathBuf {
 
 pub fn shm_frame_path() -> PathBuf {
     pico_data_dir().join("vr-frames.shm")
+}
+
+pub fn encoded_socket_path() -> PathBuf {
+    pico_data_dir().join("vr-encoded.sock")
 }
 
 /// Binary 26-joint OpenXR hand tracking payload sent per hand in `BridgeTrackingPacket` (792 bytes).
@@ -117,7 +122,7 @@ impl From<&HandSnapshot> for BridgeHandData {
     }
 }
 
-/// Binary tracking packet sent from Rust server -> C++ `driver_pico_linux.so` over `vr-bridge.sock` (1880 bytes).
+/// Binary tracking packet sent from Rust server -> C++ `driver_pico_linux.so` over `vr-bridge.sock` (1896 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BridgeTrackingPacket {
@@ -138,6 +143,11 @@ pub struct BridgeTrackingPacket {
     // DP-VR Direct Mode (0 = streaming, 1..=3 = DP clarity mode) & eye rotation (0=90CW,1=90CCW,2=0,3=180)
     pub dp_mode: u32,
     pub dp_rotation: u32,
+    // Zero-copy in-driver NVENC config (0=SHM fallback, 1=H264, 2=H265, 3=AV1)
+    pub enc_codec: u32,
+    pub enc_bitrate_kbps: u32,
+    pub enc_force_idr_seq: u32,
+    pub enc_pad: u32,
     pub left_gaze: [f32; 2],
     pub right_gaze: [f32; 2],
     pub left_fov: [f32; 4],  // left, right, up, down (tan or rad)
@@ -169,6 +179,31 @@ pub struct BridgeTrackingPacket {
     pub right_hand: BridgeHandData,
 }
 
+/// Wire header sent from `driver_pico_linux.so` zero-copy NVENC over `vr-encoded.sock` (104 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EncodedEyePacketHeader {
+    pub magic: u32,
+    pub eye: u32,         // 0 = left_eye, 1 = right_eye
+    pub frame_index: u32, // strictly paired left/right frame index
+    pub codec: u32,       // 1 = H264, 2 = H265, 3 = AV1
+    pub width: u32,
+    pub height: u32,
+    pub payload_len: u32,
+    pub flags: u32,       // bit 0 = IDR
+    pub orientation: [f32; 4],
+    pub position: [f32; 3],
+    pub gaze: [f32; 2],
+    pub pad: u32,
+    pub pose_ts_ns: i64,
+    pub capture_ts_ns: i64,
+    pub encode_start_ms: i64,
+    pub encode_finish_ms: i64,
+}
+
+const _: () = assert!(std::mem::size_of::<BridgeTrackingPacket>() == 1896);
+const _: () = assert!(std::mem::size_of::<EncodedEyePacketHeader>() == 104);
+
 /// Binary haptic feedback packet sent from C++ `driver_pico_linux.so` -> Rust server.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -180,7 +215,7 @@ pub struct BridgeHapticPacket {
     pub frequency: f32,
 }
 
-/// Shared memory header at offset 0 of `vr-frames.shm` (128 bytes, matches `vk_capture_layer.cpp`).
+/// Shared memory header at offset 0 of `vr-frames.shm` (128 bytes, matches `driver_pico_linux.cpp`).
 #[repr(C)]
 pub struct ShmFrameHeader {
     pub magic: u32,
@@ -191,7 +226,9 @@ pub struct ShmFrameHeader {
     pub stride: u32,
     pub format: u32, // 1 = RGBA8, 2 = BGRA8
     pub timestamp_ns: i64,
-    pub _reserved: [u8; 88],
+    pub left_gaze: [f32; 2],
+    pub right_gaze: [f32; 2],
+    pub _reserved: [u8; 72],
 }
 
 /// Spawn the binary Unix socket bridge server talking to `driver_pico_linux.so` inside `vrserver`.
@@ -261,78 +298,91 @@ pub fn spawn_steamvr_driver_bridge(
                                     }
                                 });
 
-                                // Writer task: push 6DoF poses + buttons to SteamVR at ~120 Hz
-                                let mut tick = tokio::time::interval(Duration::from_micros(8333));
+                                // Writer task: event-driven zero-delay push on every HMD pose /
+                                // controller / FOV / IDR update (50ms keepalive when idle).
+                                // Eliminates 120Hz/90Hz async polling beat-frequency jitter!
+                                let notify = hub_c.bridge_notify();
+                                let mut first_send = true;
                                 loop {
-                                    tokio::select! {
-                                        res = conn_stop.changed() => {
-                                            if res.is_err() || *conn_stop.borrow() {
-                                                break;
+                                    if !first_send {
+                                        tokio::select! {
+                                            res = conn_stop.changed() => {
+                                                if res.is_err() || *conn_stop.borrow() {
+                                                    break;
+                                                }
                                             }
+                                            _ = notify.notified() => {}
+                                            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
                                         }
-                                        _ = tick.tick() => {
-                                            let snap = hub_c.snapshot();
-                                            let pkt = BridgeTrackingPacket {
-                                                magic: BRIDGE_MAGIC,
-                                                version: BRIDGE_VERSION,
-                                                timestamp_ns: snap.hmd.timestamp_ns,
-                                                hmd_active: u32::from(snap.hmd.active),
-                                                hmd_pos: snap.hmd.position,
-                                                hmd_rot: snap.hmd.orientation,
-                                                hmd_lin_vel: snap.hmd.linear_velocity,
-                                                hmd_ang_vel: snap.hmd.angular_velocity,
-                                                ipd: snap.ipd,
-                                                refresh_rate: snap.refresh_rate.clamp(30.0, 144.0),
-                                                eye_width: snap.render_eye_width.clamp(320, 8192) & !1,
-                                                eye_height: snap.render_eye_height.clamp(320, 8192) & !1,
-                                                dp_mode: snap.dp_mode,
-                                                dp_rotation: snap.dp_rotation,
-                                                left_gaze: snap.eye.left_gaze_2d,
-                                                right_gaze: snap.eye.right_gaze_2d,
-                                                left_fov: [
-                                                    snap.left_fov.left,
-                                                    snap.left_fov.right,
-                                                    snap.left_fov.up,
-                                                    snap.left_fov.down,
-                                                ],
-                                                right_fov: [
-                                                    snap.right_fov.left,
-                                                    snap.right_fov.right,
-                                                    snap.right_fov.up,
-                                                    snap.right_fov.down,
-                                                ],
-                                                left_active: u32::from(snap.left_controller_pose.active),
-                                                left_pos: snap.left_controller_pose.position,
-                                                left_rot: snap.left_controller_pose.orientation,
-                                                left_lin_vel: snap.left_controller_pose.linear_velocity,
-                                                left_ang_vel: snap.left_controller_pose.angular_velocity,
-                                                left_buttons: snap.left_controller.state_bitmask,
-                                                left_joy_x: snap.left_controller.joystick_x,
-                                                left_joy_y: snap.left_controller.joystick_y,
-                                                left_trigger: snap.left_controller.trigger,
-                                                left_grip: snap.left_controller.grip,
-                                                right_active: u32::from(snap.right_controller_pose.active),
-                                                right_pos: snap.right_controller_pose.position,
-                                                right_rot: snap.right_controller_pose.orientation,
-                                                right_lin_vel: snap.right_controller_pose.linear_velocity,
-                                                right_ang_vel: snap.right_controller_pose.angular_velocity,
-                                                right_buttons: snap.right_controller.state_bitmask,
-                                                right_joy_x: snap.right_controller.joystick_x,
-                                                right_joy_y: snap.right_controller.joystick_y,
-                                                right_trigger: snap.right_controller.trigger,
-                                                right_grip: snap.right_controller.grip,
-                                                left_hand: BridgeHandData::from(&snap.left_hand),
-                                                right_hand: BridgeHandData::from(&snap.right_hand),
-                                            };
-                                            let bytes = unsafe {
-                                                std::slice::from_raw_parts(
-                                                    (&pkt as *const BridgeTrackingPacket) as *const u8,
-                                                    std::mem::size_of::<BridgeTrackingPacket>(),
-                                                )
-                                            };
-                                            if writer.write_all(bytes).await.is_err() {
-                                                break;
-                                            }
+                                    } else {
+                                        first_send = false;
+                                    }
+                                    {
+                                        let snap = hub_c.snapshot();
+                                        let pkt = BridgeTrackingPacket {
+                                            magic: BRIDGE_MAGIC,
+                                            version: BRIDGE_VERSION,
+                                            timestamp_ns: snap.hmd.timestamp_ns,
+                                            hmd_active: u32::from(snap.hmd.active),
+                                            hmd_pos: snap.hmd.position,
+                                            hmd_rot: snap.hmd.orientation,
+                                            hmd_lin_vel: snap.hmd.linear_velocity,
+                                            hmd_ang_vel: snap.hmd.angular_velocity,
+                                            ipd: snap.ipd,
+                                            refresh_rate: snap.refresh_rate.clamp(30.0, 144.0),
+                                            eye_width: snap.render_eye_width.clamp(320, 8192) & !1,
+                                            eye_height: snap.render_eye_height.clamp(320, 8192) & !1,
+                                            dp_mode: snap.dp_mode,
+                                            dp_rotation: snap.dp_rotation,
+                                            enc_codec: snap.enc_codec,
+                                            enc_bitrate_kbps: snap.enc_bitrate_kbps,
+                                            enc_force_idr_seq: snap.enc_force_idr_seq,
+                                            enc_pad: 0,
+                                            left_gaze: snap.eye.left_gaze_2d,
+                                            right_gaze: snap.eye.right_gaze_2d,
+                                            left_fov: [
+                                                snap.left_fov.left,
+                                                snap.left_fov.right,
+                                                snap.left_fov.up,
+                                                snap.left_fov.down,
+                                            ],
+                                            right_fov: [
+                                                snap.right_fov.left,
+                                                snap.right_fov.right,
+                                                snap.right_fov.up,
+                                                snap.right_fov.down,
+                                            ],
+                                            left_active: u32::from(snap.left_controller_pose.active),
+                                            left_pos: snap.left_controller_pose.position,
+                                            left_rot: snap.left_controller_pose.orientation,
+                                            left_lin_vel: snap.left_controller_pose.linear_velocity,
+                                            left_ang_vel: snap.left_controller_pose.angular_velocity,
+                                            left_buttons: snap.left_controller.state_bitmask,
+                                            left_joy_x: snap.left_controller.joystick_x,
+                                            left_joy_y: snap.left_controller.joystick_y,
+                                            left_trigger: snap.left_controller.trigger,
+                                            left_grip: snap.left_controller.grip,
+                                            right_active: u32::from(snap.right_controller_pose.active),
+                                            right_pos: snap.right_controller_pose.position,
+                                            right_rot: snap.right_controller_pose.orientation,
+                                            right_lin_vel: snap.right_controller_pose.linear_velocity,
+                                            right_ang_vel: snap.right_controller_pose.angular_velocity,
+                                            right_buttons: snap.right_controller.state_bitmask,
+                                            right_joy_x: snap.right_controller.joystick_x,
+                                            right_joy_y: snap.right_controller.joystick_y,
+                                            right_trigger: snap.right_controller.trigger,
+                                            right_grip: snap.right_controller.grip,
+                                            left_hand: BridgeHandData::from(&snap.left_hand),
+                                            right_hand: BridgeHandData::from(&snap.right_hand),
+                                        };
+                                        let bytes = unsafe {
+                                            std::slice::from_raw_parts(
+                                                (&pkt as *const BridgeTrackingPacket) as *const u8,
+                                                std::mem::size_of::<BridgeTrackingPacket>(),
+                                            )
+                                        };
+                                        if writer.write_all(bytes).await.is_err() {
+                                            break;
                                         }
                                     }
                                 }
@@ -404,6 +454,109 @@ impl SteamVrShmReader {
             len: SHM_TOTAL_SIZE,
             last_seq: 0,
         })
+    }
+
+    /// Fast path: read a newly presented stereo side-by-side frame from `vrcompositor`
+    /// directly as `(left_rgba, right_rgba, timestamp_ns, left_gaze, right_gaze)` of size
+    /// `dst_w x dst_h` (4 bytes/px).
+    /// When dimensions match (`eye_src_w == dst_w && src_h == dst_h && !is_bgra`),
+    /// uses contiguous row `copy_from_slice` memcpys (~50x faster than pixel-wise RGB24).
+    pub fn try_read_stereo_rgba(
+        &mut self,
+        dst_w: usize,
+        dst_h: usize,
+    ) -> Option<(Vec<u8>, Vec<u8>, i64, [f32; 2], [f32; 2])> {
+        if dst_w == 0 || dst_h == 0 {
+            return None;
+        }
+        let hdr_ptr = self.ptr as *const ShmFrameHeader;
+        let magic = unsafe { std::ptr::read_volatile(&(*hdr_ptr).magic) };
+        if magic != SHM_MAGIC {
+            return None;
+        }
+        let hdr = unsafe { &*hdr_ptr };
+        for _attempt in 0..8 {
+            let seq1 = hdr.seq.load(Ordering::Acquire);
+            if seq1 == 0 || seq1 == self.last_seq {
+                return None;
+            }
+            if (seq1 & 1) == 1 {
+                std::thread::sleep(Duration::from_micros(500));
+                continue;
+            }
+            let src_w = unsafe { std::ptr::read_volatile(&(*hdr_ptr).width) } as usize;
+            let src_h = unsafe { std::ptr::read_volatile(&(*hdr_ptr).height) } as usize;
+            let stride = unsafe { std::ptr::read_volatile(&(*hdr_ptr).stride) } as usize;
+            let format = unsafe { std::ptr::read_volatile(&(*hdr_ptr).format) };
+            let ts = unsafe { std::ptr::read_volatile(&(*hdr_ptr).timestamp_ns) };
+            let left_gaze = unsafe { std::ptr::read_volatile(&(*hdr_ptr).left_gaze) };
+            let right_gaze = unsafe { std::ptr::read_volatile(&(*hdr_ptr).right_gaze) };
+            let is_bgra = format == 2;
+
+            if src_w < 4
+                || src_h < 4
+                || stride < src_w.saturating_mul(4)
+                || stride
+                    .checked_mul(src_h)
+                    .map(|n| n > SHM_SLOT_CAPACITY)
+                    .unwrap_or(true)
+            {
+                return None;
+            }
+
+            let pixels = unsafe {
+                std::slice::from_raw_parts(self.ptr.add(SHM_HEADER_SIZE), stride * src_h)
+            };
+            let eye_src_w = src_w / 2;
+            let row_bytes = dst_w * 4;
+            let mut left = vec![0u8; row_bytes * dst_h];
+            let mut right = vec![0u8; row_bytes * dst_h];
+
+            if eye_src_w == dst_w && src_h == dst_h && !is_bgra {
+                for y in 0..dst_h {
+                    let s_off = y * stride;
+                    let d_off = y * row_bytes;
+                    left[d_off..d_off + row_bytes]
+                        .copy_from_slice(&pixels[s_off..s_off + row_bytes]);
+                    right[d_off..d_off + row_bytes]
+                        .copy_from_slice(&pixels[s_off + row_bytes..s_off + row_bytes * 2]);
+                }
+            } else {
+                for dy in 0..dst_h {
+                    let sy = (dy * src_h) / dst_h;
+                    let row = &pixels[sy * stride..sy * stride + src_w * 4];
+                    let d_row = dy * row_bytes;
+                    for dx in 0..dst_w {
+                        let sx_l = (dx * eye_src_w) / dst_w;
+                        let sx_r = eye_src_w + sx_l;
+                        let pl = sx_l * 4;
+                        let pr = sx_r * 4;
+                        let d = d_row + dx * 4;
+                        if is_bgra {
+                            left[d] = row[pl + 2];
+                            left[d + 1] = row[pl + 1];
+                            left[d + 2] = row[pl];
+                            left[d + 3] = 255;
+                            right[d] = row[pr + 2];
+                            right[d + 1] = row[pr + 1];
+                            right[d + 2] = row[pr];
+                            right[d + 3] = 255;
+                        } else {
+                            left[d..d + 4].copy_from_slice(&row[pl..pl + 4]);
+                            right[d..d + 4].copy_from_slice(&row[pr..pr + 4]);
+                        }
+                    }
+                }
+            }
+
+            std::sync::atomic::fence(Ordering::Acquire);
+            let seq2 = hdr.seq.load(Ordering::Acquire);
+            if seq1 == seq2 {
+                self.last_seq = seq1;
+                return Some((left, right, ts, left_gaze, right_gaze));
+            }
+        }
+        None
     }
 
     /// Try to read a newly presented stereo side-by-side frame from `vrcompositor`,
@@ -509,7 +662,8 @@ mod tests {
     #[test]
     fn bridge_abi_struct_sizes_match_cpp() {
         assert_eq!(std::mem::size_of::<BridgeHandData>(), 792);
-        assert_eq!(std::mem::size_of::<BridgeTrackingPacket>(), 1880);
+        assert_eq!(std::mem::size_of::<BridgeTrackingPacket>(), 1896);
+        assert_eq!(std::mem::size_of::<EncodedEyePacketHeader>(), 104);
         assert_eq!(std::mem::size_of::<BridgeHapticPacket>(), 20);
         assert_eq!(std::mem::size_of::<ShmFrameHeader>(), 128);
     }

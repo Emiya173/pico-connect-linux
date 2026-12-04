@@ -18,19 +18,25 @@
 #include <openvr_driver.h>
 
 #include "dp_direct_output.h"
+#include "nvenc_direct.h"
+#include "stream_aadt_spv.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <linux/dma-buf.h>
 #include <mutex>
+#include <poll.h>
 #include <string>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -43,8 +49,9 @@
 namespace {
 
 constexpr uint32_t kBridgeMagic = 0x5049434Fu; // "PICO"
-constexpr uint32_t kBridgeVersion = 4u;
+constexpr uint32_t kBridgeVersion = 5u;
 constexpr uint32_t kShmMagic = 0x50564B46u;    // "PVKF"
+constexpr uint32_t kEncodedMagic = 0x50454E43u; // "PENC"
 constexpr size_t kShmHeaderSize = 128;
 // 256 MiB stereo RGBA8 SHM slot (supports up to 5792x5792 per eye raw, plus GPU blit-downscale
 // for even higher 6xxx/8xxx SteamVR supersampled swapchains without ever dropping frames).
@@ -71,7 +78,7 @@ struct BridgeHandData {
 };
 static_assert(sizeof(BridgeHandData) == 792, "BridgeHandData must be 792 bytes");
 
-// Must match `BridgeTrackingPacket` in `src/vr/steamvr_bridge.rs` (1880 bytes).
+// Must match `BridgeTrackingPacket` in `src/vr/steamvr_bridge.rs` (1896 bytes).
 struct BridgeTrackingPacket {
     uint32_t magic;
     uint32_t version;
@@ -87,6 +94,10 @@ struct BridgeTrackingPacket {
     uint32_t eye_height;
     uint32_t dp_mode;
     uint32_t dp_rotation;
+    uint32_t enc_codec;        // 0 = SHM fallback, 1 = H264, 2 = H265, 3 = AV1
+    uint32_t enc_bitrate_kbps; // per-eye bitrate in kbps
+    uint32_t enc_force_idr_seq;
+    uint32_t enc_pad;
     float left_gaze[2];
     float right_gaze[2];
     float left_fov[4];
@@ -114,7 +125,29 @@ struct BridgeTrackingPacket {
     BridgeHandData left_hand;
     BridgeHandData right_hand;
 };
-static_assert(sizeof(BridgeTrackingPacket) == 1880, "BridgeTrackingPacket must be 1880 bytes");
+static_assert(sizeof(BridgeTrackingPacket) == 1896, "BridgeTrackingPacket must be 1896 bytes");
+
+// Wire header sent over `vr-encoded.sock` (followed immediately by `payload_len` NAL/OBU bytes).
+// Must match `EncodedEyePacketHeader` in `src/vr/steamvr_bridge.rs` (104 bytes).
+struct EncodedEyePacketHeader {
+    uint32_t magic;
+    uint32_t eye;           // 0 = left_eye, 1 = right_eye
+    uint32_t frame_index;   // strictly paired left/right frame index
+    uint32_t codec;         // 1 = H264, 2 = H265, 3 = AV1
+    uint32_t width;
+    uint32_t height;
+    uint32_t payload_len;
+    uint32_t flags;         // bit 0 = IDR
+    float orientation[4];   // x, y, z, w
+    float position[3];      // x, y, z
+    float gaze[2];          // normalized 0..1
+    uint32_t pad;
+    int64_t pose_ts_ns;
+    int64_t capture_ts_ns;
+    int64_t encode_start_ms;
+    int64_t encode_finish_ms;
+};
+static_assert(sizeof(EncodedEyePacketHeader) == 104, "EncodedEyePacketHeader must be 104 bytes");
 
 struct BridgeHapticPacket {
     uint32_t magic;
@@ -133,9 +166,30 @@ struct ShmFrameHeader {
     uint32_t stride;
     uint32_t format; // 1 = RGBA8, 2 = BGRA8
     int64_t timestamp_ns;
-    uint8_t reserved[88];
+    float left_gaze[2];
+    float right_gaze[2];
+    uint8_t reserved[72];
 };
 static_assert(sizeof(ShmFrameHeader) == kShmHeaderSize, "ShmFrameHeader must be 128 bytes");
+
+constexpr uint32_t kAadtHighResThreshold = 3000u;
+
+inline uint32_t Align64(uint32_t v) {
+    return std::max<uint32_t>(320u, (v + 31u) & ~63u);
+}
+
+inline uint32_t CalcStreamAadtDim(uint32_t render_dim, bool large_size) {
+    uint32_t raw = large_size ? (render_dim * 5u) / 12u : (render_dim / 2u);
+    return Align64(raw);
+}
+
+struct StreamAadtPush {
+    float bounds[4];     // uMin, uMax, vMin, vMax
+    float gaze[2];       // normalized 0..1
+    int32_t large_size;  // 1 if render_w >= 3000 else 0
+    int32_t decode_srgb; // 1 if source is UNORM holding sRGB values
+};
+static_assert(sizeof(StreamAadtPush) == 32, "StreamAadtPush must be 32 bytes");
 
 // KeyStateBitmask from ps_common.pdb
 constexpr uint32_t kBtnAXClick = 1u << 0;
@@ -163,7 +217,13 @@ std::string GetDataDir() {
 
 std::string GetBridgeSocketPath() { return GetDataDir() + "/vr-bridge.sock"; }
 std::string GetShmFramePath() { return GetDataDir() + "/vr-frames.shm"; }
+std::string GetEncodedSocketPath() { return GetDataDir() + "/vr-encoded.sock"; }
 std::string GetDriverConfigPath() { return GetDataDir() + "/driver-config.txt"; }
+
+int64_t NowEpochMs() {
+    auto now = std::chrono::system_clock::now().time_since_epoch();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
+}
 
 void LoadDriverDisplayConfig(uint32_t& eye_w, uint32_t& eye_h, float& fps,
                              uint32_t& dp_mode, uint32_t& dp_rotation) {
@@ -232,6 +292,68 @@ int32_t ClampCoord(float norm, uint32_t dim) {
     return static_cast<int32_t>(std::lround(c * static_cast<float>(dim)));
 }
 
+// Extract rigid pose (orientation [x,y,z,w] + position [x,y,z]) from SteamVR's
+// `SubmitLayerPerEye_t::mHmdPose` (row-major 3x4 `WorldFromHmd` matrix).
+bool ExtractRigidPoseFromHmdMatrix34(const vr::HmdMatrix34_t& m, float out_rot[4], float out_pos[3]) {
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            if (!std::isfinite(m.m[r][c])) return false;
+        }
+    }
+    const float r00 = m.m[0][0], r01 = m.m[0][1], r02 = m.m[0][2];
+    const float r10 = m.m[1][0], r11 = m.m[1][1], r12 = m.m[1][2];
+    const float r20 = m.m[2][0], r21 = m.m[2][1], r22 = m.m[2][2];
+
+    const float c0 = r00 * r00 + r10 * r10 + r20 * r20;
+    const float c1 = r01 * r01 + r11 * r11 + r21 * r21;
+    const float c2 = r02 * r02 + r12 * r12 + r22 * r22;
+    if (c0 < 0.8f || c0 > 1.2f || c1 < 0.8f || c1 > 1.2f || c2 < 0.8f || c2 > 1.2f) {
+        return false;
+    }
+    const float det = r00 * (r11 * r22 - r12 * r21) - r01 * (r10 * r22 - r12 * r20) +
+                      r02 * (r10 * r21 - r11 * r20);
+    if (det < 0.5f || det > 1.5f) return false;
+
+    float w, x, y, z;
+    const float tr = r00 + r11 + r22;
+    if (tr > 0.0f) {
+        float s = std::sqrt(tr + 1.0f) * 2.0f;
+        w = 0.25f * s;
+        x = (r21 - r12) / s;
+        y = (r02 - r20) / s;
+        z = (r10 - r01) / s;
+    } else if (r00 > r11 && r00 > r22) {
+        float s = std::sqrt(1.0f + r00 - r11 - r22) * 2.0f;
+        w = (r21 - r12) / s;
+        x = 0.25f * s;
+        y = (r01 + r10) / s;
+        z = (r02 + r20) / s;
+    } else if (r11 > r22) {
+        float s = std::sqrt(1.0f + r11 - r00 - r22) * 2.0f;
+        w = (r02 - r20) / s;
+        x = (r01 + r10) / s;
+        y = 0.25f * s;
+        z = (r12 + r21) / s;
+    } else {
+        float s = std::sqrt(1.0f + r22 - r00 - r11) * 2.0f;
+        w = (r10 - r01) / s;
+        x = (r02 + r20) / s;
+        y = (r12 + r21) / s;
+        z = 0.25f * s;
+    }
+    const float n2 = x * x + y * y + z * z + w * w;
+    if (!std::isfinite(n2) || n2 < 1e-6f) return false;
+    const float inv = 1.0f / std::sqrt(n2);
+    out_rot[0] = x * inv;
+    out_rot[1] = y * inv;
+    out_rot[2] = z * inv;
+    out_rot[3] = w * inv;
+    out_pos[0] = m.m[0][3];
+    out_pos[1] = m.m[1][3];
+    out_pos[2] = m.m[2][3];
+    return true;
+}
+
 vr::DriverPose_t MakePose(bool active, const float pos[3], const float rot[4],
                           const float lin[3], const float ang[3]) {
     vr::DriverPose_t pose{};
@@ -253,17 +375,72 @@ vr::DriverPose_t MakePose(bool active, const float pos[3], const float rot[4],
         pose.qRotation.x = rot[0];
         pose.qRotation.y = rot[1];
         pose.qRotation.z = rot[2];
-        pose.vecVelocity[0] = lin[0];
-        pose.vecVelocity[1] = lin[1];
-        pose.vecVelocity[2] = lin[2];
-        pose.vecAngularVelocity[0] = ang[0];
-        pose.vecAngularVelocity[1] = ang[1];
-        pose.vecAngularVelocity[2] = ang[2];
+        if (lin) {
+            pose.vecVelocity[0] = lin[0];
+            pose.vecVelocity[1] = lin[1];
+            pose.vecVelocity[2] = lin[2];
+        }
+        if (ang) {
+            pose.vecAngularVelocity[0] = ang[0];
+            pose.vecAngularVelocity[1] = ang[1];
+            pose.vecAngularVelocity[2] = ang[2];
+        }
     } else {
         pose.vecPosition[1] = 1.6;
         pose.qRotation = {1.0, 0.0, 0.0, 0.0};
     }
     return pose;
+}
+
+// Export the sync_file fd a reader must wait on (the writer's fences) from a dma-buf fd.
+// Returns -1 when the fd is not a dma-buf (e.g. NVIDIA OPAQUE_FD) or kernel lacks the ioctl.
+inline int ExportReadSyncFile(int dmabuf_fd) {
+#if defined(DMA_BUF_IOCTL_EXPORT_SYNC_FILE)
+    if (dmabuf_fd < 0) return -1;
+    struct dma_buf_export_sync_file export_info {};
+    export_info.flags = DMA_BUF_SYNC_READ;
+    export_info.fd = -1;
+    if (::ioctl(dmabuf_fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &export_info) != 0) {
+        return -1;
+    }
+    return export_info.fd;
+#else
+    (void)dmabuf_fd;
+    return -1;
+#endif
+}
+
+inline void CloseWaitFds(int fds[2]) {
+    for (int e = 0; e < 2; ++e) {
+        if (fds[e] >= 0) {
+            ::close(fds[e]);
+            fds[e] = -1;
+        }
+    }
+}
+
+// Convert quaternion [x, y, z, w] to row-major 3x3 rotation matrix matching OpenVR HmdMatrix34_t.
+inline void QuatXyzwToMat33(const float q[4], float m[3][3]) {
+    float x = q[0], y = q[1], z = q[2], w = q[3];
+    const float n2 = x * x + y * y + z * z + w * w;
+    if (n2 > 1e-8f) {
+        const float inv = 1.0f / std::sqrt(n2);
+        x *= inv; y *= inv; z *= inv; w *= inv;
+    } else {
+        x = 0.0f; y = 0.0f; z = 0.0f; w = 1.0f;
+    }
+    const float xx = x * x, yy = y * y, zz = z * z;
+    const float xy = x * y, xz = x * z, yz = y * z;
+    const float wx = w * x, wy = w * y, wz = w * z;
+    m[0][0] = 1.0f - 2.0f * (yy + zz);
+    m[0][1] = 2.0f * (xy - wz);
+    m[0][2] = 2.0f * (xz + wy);
+    m[1][0] = 2.0f * (xy + wz);
+    m[1][1] = 1.0f - 2.0f * (xx + zz);
+    m[1][2] = 2.0f * (yz - wx);
+    m[2][0] = 2.0f * (xz - wy);
+    m[2][1] = 2.0f * (yz + wx);
+    m[2][2] = 1.0f - 2.0f * (xx + yy);
 }
 
 // Lightweight Vulkan importer + stereo frame copier for SteamVR Linux Direct Mode
@@ -274,6 +451,7 @@ public:
         vr::SharedTextureHandle_t handle = 0;
         VkImage image = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
+        int sync_fd = -1; // dup of shared image fd for DMA_BUF_IOCTL_EXPORT_SYNC_FILE
         uint32_t width = 0;
         uint32_t height = 0;
         VkFormat format = VK_FORMAT_R8G8B8A8_SRGB;
@@ -291,20 +469,29 @@ public:
         vr::SharedTextureHandle_t right = 0;
         vr::VRTextureBounds_t left_bounds{0.0f, 0.0f, 1.0f, 1.0f};
         vr::VRTextureBounds_t right_bounds{0.0f, 0.0f, 1.0f, 1.0f};
+        float pose_rot[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        float pose_pos[3] = {0.0f, 1.6f, 0.0f};
+        int64_t pose_ts_ns = 0;
     };
 
     bool Init() {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (ready_) return true;
-        if (!InitLocked()) {
-            ShutdownLocked();
-            return false;
+        {
+            std::lock_guard<std::mutex> elk(enc_mu_);
+            std::lock_guard<std::mutex> plk(present_mu_);
+            if (ready_) return true;
+            if (!InitLocked()) {
+                ShutdownLocked();
+                return false;
+            }
         }
+        StartBackgroundThreads();
         return true;
     }
 
     void Shutdown() {
-        std::lock_guard<std::mutex> lk(mu_);
+        StopBackgroundThreads();
+        std::lock_guard<std::mutex> elk(enc_mu_);
+        std::lock_guard<std::mutex> plk(present_mu_);
         ShutdownLocked();
     }
 
@@ -315,6 +502,12 @@ public:
             target_eye_h_.store(h & ~1u, std::memory_order_relaxed);
         }
     }
+    void SetRefreshRate(float fps) {
+        if (fps >= 30.0f && fps <= 144.0f) {
+            const int64_t iv_ns = static_cast<int64_t>(std::llround(1e9 / static_cast<double>(fps)));
+            vsync_interval_ns_.store(iv_ns, std::memory_order_relaxed);
+        }
+    }
     void SetDpState(uint32_t dp_mode, uint32_t dp_rotation,
                     const pico_dp::DpEyeMetadata& left_meta,
                     const pico_dp::DpEyeMetadata& right_meta) {
@@ -323,6 +516,41 @@ public:
         dp_rotation_ = dp_rotation;
         dp_meta_left_ = left_meta;
         dp_meta_right_ = right_meta;
+    }
+    struct PoseHistoryEntry {
+        float rot[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        float pos[3] = {0.0f, 1.6f, 0.0f};
+        float mat[3][3] = {{1,0,0},{0,1,0},{0,0,1}};
+        int64_t ts_ns = 0;
+        std::chrono::steady_clock::time_point recv_tp{};
+        bool valid = false;
+    };
+
+    void SetStreamState(uint32_t enc_codec, uint32_t enc_bitrate_kbps, uint32_t fps,
+                        uint32_t force_idr_seq, const float hmd_rot[4],
+                        const float hmd_pos[3], int64_t pose_ts_ns) {
+        if (fps >= 30 && fps <= 144) {
+            SetRefreshRate(static_cast<float>(fps));
+        }
+        std::lock_guard<std::mutex> lk(dp_meta_mu_);
+        enc_codec_ = enc_codec;
+        if (enc_bitrate_kbps >= 2000) enc_bitrate_kbps_ = enc_bitrate_kbps;
+        if (fps >= 30 && fps <= 144) enc_fps_ = fps;
+        enc_force_idr_seq_ = force_idr_seq;
+        for (int i = 0; i < 4; ++i) cur_pose_rot_[i] = hmd_rot[i];
+        for (int i = 0; i < 3; ++i) cur_pose_pos_[i] = hmd_pos[i];
+        cur_pose_ts_ns_ = pose_ts_ns;
+        if (pose_ts_ns > 0 && pose_ts_ns != last_ring_ts_ns_) {
+            last_ring_ts_ns_ = pose_ts_ns;
+            auto& slot = pose_ring_[pose_ring_head_];
+            for (int i = 0; i < 4; ++i) slot.rot[i] = hmd_rot[i];
+            for (int i = 0; i < 3; ++i) slot.pos[i] = hmd_pos[i];
+            QuatXyzwToMat33(hmd_rot, slot.mat);
+            slot.ts_ns = pose_ts_ns;
+            slot.recv_tp = std::chrono::steady_clock::now();
+            slot.valid = true;
+            pose_ring_head_ = (pose_ring_head_ + 1u) % kPoseRingSize;
+        }
     }
     bool HasAdapterLuid(uint64_t* out_luid) const {
         if (has_luid_ && out_luid) {
@@ -336,13 +564,19 @@ public:
         uint32_t unPid,
         const vr::IVRDriverDirectModeComponent::SwapTextureSetDesc_t* pDesc,
         vr::IVRDriverDirectModeComponent::SwapTextureSet_t* pOut) {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::lock_guard<std::mutex> elk(enc_mu_);
+        std::lock_guard<std::mutex> plk(present_mu_);
         if (!ready_ || !pDesc || !pOut) return;
         for (int i = 0; i < 3; ++i) pOut->rSharedTextureHandles[i] = 0;
         pOut->unTextureFlags = 0;
 
         auto* ipc = vr::VRIPCResourceManager();
-        if (!ipc) return;
+        if (!ipc) {
+            if (auto* log = vr::VRDriverLog()) {
+                log->Log("[pico_linux] CreateSwapTextureSet: VRIPCResourceManager() returned null\n");
+            }
+            return;
+        }
 
         VkFormat vk_fmt = ResolveVkFormat(pDesc->nFormat);
         SwapSet set{};
@@ -378,13 +612,18 @@ public:
                 break;
             }
 
+            int sync_fd = ::dup(fd);
             ImportedTex tex{};
             if (!ImportOpaqueFdImageLocked(h, fd, pDesc->nWidth, pDesc->nHeight, vk_fmt, unPid, &tex)) {
+                if (sync_fd >= 0) ::close(sync_fd);
                 if (fd >= 0) ::close(fd);
                 ipc->UnrefResource(h);
                 all_ok = false;
                 break;
             }
+            tex.sync_fd = sync_fd;
+            // Keep the creation/process reference alive until DestroySwapTextureSet();
+            // RefResource() is per-process, so unreffing here destroys the handle before vrcompositor can ref it.
             textures_[h] = tex;
             set.handles[i] = h;
             pOut->rSharedTextureHandles[i] = h;
@@ -400,12 +639,24 @@ public:
             return;
         }
 
+        if (auto* log = vr::VRDriverLog()) {
+            char msg[256];
+            std::snprintf(msg, sizeof(msg),
+                          "[pico_linux] CreateSwapTextureSet: pid=%u %ux%u fmt=%u (vk=%d) h0=0x%llx\n",
+                          unPid, pDesc->nWidth, pDesc->nHeight, pDesc->nFormat,
+                          static_cast<int>(vk_fmt),
+                          static_cast<unsigned long long>(set.handles[0]));
+            log->Log(msg);
+        }
         swap_sets_.push_back(set);
     }
 
     void DestroySwapTextureSet(vr::SharedTextureHandle_t h) {
-        std::lock_guard<std::mutex> lk(mu_);
         if (h == 0) return;
+        DrainPendingJob();
+        std::lock_guard<std::mutex> elk(enc_mu_);
+        std::lock_guard<std::mutex> plk(present_mu_);
+        ++swap_generation_;
         if (fence_in_flight_ && device_ && fence_ && pfn_wait_fences_) {
             pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
             fence_in_flight_ = false;
@@ -421,7 +672,10 @@ public:
     }
 
     void DestroyAllSwapTextureSets(uint32_t pid) {
-        std::lock_guard<std::mutex> lk(mu_);
+        DrainPendingJob();
+        std::lock_guard<std::mutex> elk(enc_mu_);
+        std::lock_guard<std::mutex> plk(present_mu_);
+        ++swap_generation_;
         if (fence_in_flight_ && device_ && fence_ && pfn_wait_fences_) {
             pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
             fence_in_flight_ = false;
@@ -439,7 +693,7 @@ public:
     }
 
     void GetNextSwapTextureSetIndex(vr::SharedTextureHandle_t handles[2], uint32_t (*pIndices)[2]) {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::lock_guard<std::mutex> plk(present_mu_);
         if (!pIndices) return;
         for (int eye = 0; eye < 2; ++eye) {
             if (handles[eye] == 0) {
@@ -460,7 +714,7 @@ public:
     }
 
     void SubmitLayer(const vr::IVRDriverDirectModeComponent::SubmitLayerPerEye_t (&perEye)[2]) {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::lock_guard<std::mutex> plk(present_mu_);
         if (submitted_layers_.size() >= 8) return;
         if (perEye[0].hTexture == 0 && perEye[1].hTexture == 0) return;
         SubmittedLayer layer{};
@@ -468,74 +722,482 @@ public:
         layer.right = perEye[1].hTexture;
         layer.left_bounds = perEye[0].bounds;
         layer.right_bounds = perEye[1].bounds;
+
+        float mat_rot[4]{};
+        float mat_pos[3]{};
+        const bool has_mat_pose = ExtractRigidPoseFromHmdMatrix34(perEye[0].mHmdPose, mat_rot, mat_pos);
+
+        float fallback_rot[4]{};
+        float fallback_pos[3]{};
+        float matched_rot[4]{};
+        float matched_pos[3]{};
+        int64_t matched_ts_ns = 0;
+        bool matched_history = false;
+        float best_err = 1e9f;
+        {
+            std::lock_guard<std::mutex> dlk(dp_meta_mu_);
+            for (int i = 0; i < 4; ++i) fallback_rot[i] = cur_pose_rot_[i];
+            for (int i = 0; i < 3; ++i) fallback_pos[i] = cur_pose_pos_[i];
+            matched_ts_ns = cur_pose_ts_ns_;
+            if (has_mat_pose) {
+                // ALVR PoseHistory::GetBestPoseMatch: search newest-first within 250 ms
+                // using Frobenius distance on the 3x3 rotation matrix so we recover the EXACT
+                // verbatim HMD quaternion, position, and HMD-clock `pose_ts_ns` (zero matrix->quat
+                // sign flips, zero float rounding drift, zero playspace transform mismatch!).
+                const auto now_tp = std::chrono::steady_clock::now();
+                constexpr auto kMatchWindow = std::chrono::milliseconds(250);
+                for (uint32_t step = 0; step < kPoseRingSize; ++step) {
+                    const uint32_t idx = (pose_ring_head_ + kPoseRingSize - 1u - step) % kPoseRingSize;
+                    const auto& e = pose_ring_[idx];
+                    if (!e.valid) break;
+                    if (now_tp - e.recv_tp > kMatchWindow) break;
+                    float dist = 0.0f;
+                    for (int r = 0; r < 3; ++r) {
+                        for (int c = 0; c < 3; ++c) {
+                            const float d = e.mat[r][c] - perEye[0].mHmdPose.m[r][c];
+                            dist += d * d;
+                        }
+                    }
+                    if (dist < best_err) {
+                        best_err = dist;
+                        matched_ts_ns = e.ts_ns;
+                        for (int i = 0; i < 4; ++i) matched_rot[i] = e.rot[i];
+                        for (int i = 0; i < 3; ++i) matched_pos[i] = e.pos[i];
+                        matched_history = true;
+                    }
+                }
+            }
+        }
+        if (matched_history && best_err < 0.05f) {
+            for (int i = 0; i < 4; ++i) layer.pose_rot[i] = matched_rot[i];
+            for (int i = 0; i < 3; ++i) layer.pose_pos[i] = matched_pos[i];
+        } else if (has_mat_pose) {
+            for (int i = 0; i < 4; ++i) layer.pose_rot[i] = mat_rot[i];
+            for (int i = 0; i < 3; ++i) layer.pose_pos[i] = mat_pos[i];
+        } else {
+            for (int i = 0; i < 4; ++i) layer.pose_rot[i] = fallback_rot[i];
+            for (int i = 0; i < 3; ++i) layer.pose_pos[i] = fallback_pos[i];
+        }
+        layer.pose_ts_ns = matched_ts_ns;
+
+        if (submit_pose_log_count_ < 5) {
+            ++submit_pose_log_count_;
+            if (auto* log = vr::VRDriverLog()) {
+                char msg[420];
+                std::snprintf(
+                    msg, sizeof(msg),
+                    "[pico_linux] SubmitLayer #%u: mat=%d hist=%d(err=%.6f) pose q=[%.4f,%.4f,%.4f,%.4f] p=[%.3f,%.3f,%.3f] cur q=[%.4f,%.4f,%.4f,%.4f]\n",
+                    submit_pose_log_count_, has_mat_pose ? 1 : 0, matched_history ? 1 : 0, best_err,
+                    layer.pose_rot[0], layer.pose_rot[1], layer.pose_rot[2], layer.pose_rot[3],
+                    layer.pose_pos[0], layer.pose_pos[1], layer.pose_pos[2],
+                    fallback_rot[0], fallback_rot[1], fallback_rot[2], fallback_rot[3]);
+                log->Log(msg);
+            }
+        }
         submitted_layers_.push_back(layer);
     }
 
     void Present() {
-        std::lock_guard<std::mutex> lk(mu_);
-        auto layers = std::move(submitted_layers_);
-        submitted_layers_.clear();
+        EncodeJob job{};
+        bool enqueue_job = false;
+        bool run_dp = false;
+        SubmittedLayer dp_layer{};
+        uint32_t cur_dp_mode = 0;
+        uint32_t cur_dp_rot = 0;
+        pico_dp::DpEyeMetadata cur_meta_l{};
+        pico_dp::DpEyeMetadata cur_meta_r{};
+        {
+            // Lock ONLY `present_mu_` (< 20 us): NEVER contend with `enc_mu_` held by EncodeWorker!
+            std::lock_guard<std::mutex> plk(present_mu_);
+            auto layers = std::move(submitted_layers_);
+            submitted_layers_.clear();
 
-        if (!ready_ || layers.empty()) return;
+            if (!ready_ || layers.empty()) return;
 
-        // Wait for any previous in-flight GPU work before touching cmd_buf_/fence_/staging
+            // Select the primary layer that has valid imported textures for both eyes
+            const SubmittedLayer* active = nullptr;
+            const ImportedTex* tl = nullptr;
+            const ImportedTex* tr = nullptr;
+            for (const auto& layer : layers) {
+                auto it_l = textures_.find(layer.left);
+                auto it_r = textures_.find(layer.right);
+                if (it_l != textures_.end() && it_r != textures_.end()) {
+                    active = &layer;
+                    tl = &it_l->second;
+                    tr = &it_r->second;
+                    break;
+                }
+            }
+            if (!active || !tl || !tr) return;
+
+            uint32_t cur_enc_codec = 0;
+            uint32_t cur_enc_bitrate_kbps = 75000;
+            uint32_t cur_enc_fps = 90;
+            uint32_t cur_idr_seq = 0;
+            {
+                std::lock_guard<std::mutex> dlk(dp_meta_mu_);
+                cur_dp_mode = dp_mode_;
+                cur_dp_rot = dp_rotation_;
+                cur_enc_codec = enc_codec_;
+                cur_enc_bitrate_kbps = enc_bitrate_kbps_;
+                cur_enc_fps = enc_fps_;
+                cur_idr_seq = enc_force_idr_seq_;
+                cur_meta_l = dp_meta_left_;
+                cur_meta_r = dp_meta_right_;
+            }
+
+            if (cur_dp_mode > 0 && has_graphics_queue_) {
+                dp_layer = *active;
+                run_dp = true;
+            } else if (cur_enc_codec == 0) {
+                // Idle fast-path (`enc_codec == 0` when VR streaming is stopped or not yet started):
+                // return in < 5 us so vrcompositor never hits WaitForAcquire timeouts or crashes on exit!
+                return;
+            } else {
+                job.left_handle = active->left;
+                job.right_handle = active->right;
+                job.left_bounds = active->left_bounds;
+                job.right_bounds = active->right_bounds;
+                for (int i = 0; i < 4; ++i) job.pose_rot[i] = active->pose_rot[i];
+                for (int i = 0; i < 3; ++i) job.pose_pos[i] = active->pose_pos[i];
+                job.pose_ts_ns = active->pose_ts_ns;
+                job.enc_codec = cur_enc_codec;
+                job.enc_bitrate_kbps = cur_enc_bitrate_kbps;
+                job.enc_fps = cur_enc_fps;
+                job.idr_seq = cur_idr_seq;
+                job.meta_l = cur_meta_l;
+                job.meta_r = cur_meta_r;
+                job.generation = swap_generation_;
+                job.enqueue_tp = std::chrono::steady_clock::now();
+
+                job.wait_fds[0] = ExportReadSyncFile(tl->sync_fd);
+                job.wait_fds[1] = ExportReadSyncFile(tr->sync_fd);
+                if (job.wait_fds[0] < 0 || job.wait_fds[1] < 0) {
+                    CloseWaitFds(job.wait_fds);
+                }
+                if (!logged_sync_fd_mode_) {
+                    logged_sync_fd_mode_ = true;
+                    if (auto* log = vr::VRDriverLog()) {
+                        char msg[192];
+                        std::snprintf(
+                            msg, sizeof(msg),
+                            "[pico_linux] Present sync mode: dma_buf_sync_file=%d guard_sleep_ms=%d\n",
+                            (job.wait_fds[0] >= 0 && job.wait_fds[1] >= 0) ? 1 : 0, kGuardSleepMs);
+                        log->Log(msg);
+                    }
+                }
+                enqueue_job = true;
+            }
+        }
+
+        if (run_dp) {
+            std::lock_guard<std::mutex> elk(enc_mu_);
+            ImportedTex tl_copy{}, tr_copy{};
+            {
+                std::lock_guard<std::mutex> plk(present_mu_);
+                auto it_l = textures_.find(dp_layer.left);
+                auto it_r = textures_.find(dp_layer.right);
+                if (!ready_ || it_l == textures_.end() || it_r == textures_.end()) return;
+                tl_copy = it_l->second;
+                tr_copy = it_r->second;
+            }
+            if (fence_in_flight_) {
+                if (pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+                    return;
+                }
+                fence_in_flight_ = false;
+            }
+            if (dp_out_.EnsureActive()) {
+                uint32_t fidx = ++dp_frame_index_;
+                cur_meta_l.frame_index = fidx;
+                cur_meta_r.frame_index = fidx;
+                if (dp_out_.PresentDirect(cmd_buf_, fence_,
+                                          tl_copy.image, tl_copy.format, dp_layer.left_bounds,
+                                          tr_copy.image, tr_copy.format, dp_layer.right_bounds,
+                                          cur_meta_l, cur_meta_r,
+                                          static_cast<int32_t>(cur_dp_mode),
+                                          static_cast<int32_t>(cur_dp_rot))) {
+                    fence_in_flight_ = true;
+                }
+            }
+            return;
+        }
+
+        if (enqueue_job) {
+            std::lock_guard<std::mutex> jlk(job_mu_);
+            if (worker_stop_) {
+                CloseWaitFds(job.wait_fds);
+                return;
+            }
+            if (job_pending_) {
+                CloseWaitFds(pending_job_.wait_fds);
+            }
+            pending_job_ = job;
+            job_pending_ = true;
+            job_cv_.notify_one();
+        }
+    }
+
+    void PostPresent(uint32_t throttle_frames) {
+        // ALVR PaceAfterPresent: hold the compositor thread until the tick after the one just
+        // declared by VsyncAnnouncer (+ any extra frames SteamVR requested via Throttling_t).
+        const auto interval = GetVsyncInterval();
+        std::chrono::steady_clock::time_point target{};
+        bool has_tick = false;
+        {
+            std::lock_guard<std::mutex> vlk(vsync_mu_);
+            if (vsync_has_last_tick_) {
+                target = vsync_last_tick_ + interval * (1u + throttle_frames);
+                has_tick = true;
+            }
+        }
+        if (!has_tick) {
+            std::this_thread::sleep_for(interval);
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (target > now) {
+            std::this_thread::sleep_until(target);
+        }
+    }
+
+    uint32_t TakeSkippedVsyncs() {
+        std::lock_guard<std::mutex> vlk(vsync_mu_);
+        const uint64_t skipped = vsync_skipped_;
+        vsync_skipped_ = 0;
+        return static_cast<uint32_t>(std::min<uint64_t>(skipped, UINT32_MAX));
+    }
+
+private:
+    static constexpr int kGuardSleepMs = 4;
+    static constexpr double kJobAgeLimitFrames = 1.5;
+    static constexpr int64_t kGpuWaitPollCapFrames = 2;
+    static constexpr uint32_t kGpuWaitDisarmThreshold = 30;
+    static constexpr auto kVsyncRunningStart = std::chrono::microseconds(2000);
+
+    struct EncodeJob {
+        vr::SharedTextureHandle_t left_handle = 0;
+        vr::SharedTextureHandle_t right_handle = 0;
+        vr::VRTextureBounds_t left_bounds{0.0f, 0.0f, 1.0f, 1.0f};
+        vr::VRTextureBounds_t right_bounds{0.0f, 0.0f, 1.0f, 1.0f};
+        float pose_rot[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        float pose_pos[3] = {0.0f, 1.6f, 0.0f};
+        int64_t pose_ts_ns = 0;
+        uint32_t enc_codec = 0;
+        uint32_t enc_bitrate_kbps = 75000;
+        uint32_t enc_fps = 90;
+        uint32_t idr_seq = 0;
+        pico_dp::DpEyeMetadata meta_l{};
+        pico_dp::DpEyeMetadata meta_r{};
+        uint64_t generation = 0;
+        int wait_fds[2] = {-1, -1};
+        std::chrono::steady_clock::time_point enqueue_tp{};
+    };
+
+    std::chrono::nanoseconds GetVsyncInterval() const {
+        int64_t ns = vsync_interval_ns_.load(std::memory_order_relaxed);
+        if (ns < 5'000'000LL || ns > 40'000'000LL) {
+            ns = 11'111'111LL; // 90 Hz default
+        }
+        return std::chrono::nanoseconds(ns);
+    }
+
+    void StartBackgroundThreads() {
+        {
+            std::lock_guard<std::mutex> jlk(job_mu_);
+            worker_stop_ = false;
+            job_pending_ = false;
+        }
+        if (!encode_thread_.joinable()) {
+            encode_thread_ = std::thread(&LinuxDirectModeVulkan::EncodeWorkerLoop, this);
+        }
+        vsync_stop_.store(false, std::memory_order_release);
+        if (!vsync_thread_.joinable()) {
+            vsync_thread_ = std::thread(&LinuxDirectModeVulkan::VsyncAnnouncerLoop, this);
+        }
+    }
+
+    void StopBackgroundThreads() {
+        // Stop VSync announcer before encode worker (exact ALVR teardown order).
+        vsync_stop_.store(true, std::memory_order_release);
+        if (vsync_thread_.joinable()) {
+            vsync_thread_.join();
+        }
+        {
+            std::lock_guard<std::mutex> jlk(job_mu_);
+            worker_stop_ = true;
+            if (job_pending_) {
+                CloseWaitFds(pending_job_.wait_fds);
+                job_pending_ = false;
+            }
+        }
+        job_cv_.notify_all();
+        if (encode_thread_.joinable()) {
+            encode_thread_.join();
+        }
+    }
+
+    void DrainPendingJob() {
+        std::lock_guard<std::mutex> jlk(job_mu_);
+        if (job_pending_) {
+            CloseWaitFds(pending_job_.wait_fds);
+            job_pending_ = false;
+        }
+    }
+
+    void VsyncAnnouncerLoop() {
+        {
+            std::lock_guard<std::mutex> vlk(vsync_mu_);
+            vsync_next_ = std::chrono::steady_clock::now() + GetVsyncInterval();
+            vsync_has_last_tick_ = false;
+            vsync_skipped_ = 0;
+        }
+        while (!vsync_stop_.load(std::memory_order_acquire)) {
+            const auto interval = GetVsyncInterval();
+            std::chrono::steady_clock::time_point next{};
+            {
+                std::lock_guard<std::mutex> vlk(vsync_mu_);
+                next = vsync_next_;
+            }
+            const auto announce = next - kVsyncRunningStart;
+            const auto before = std::chrono::steady_clock::now();
+            if (announce > before) {
+                std::this_thread::sleep_until(announce);
+            }
+            if (vsync_stop_.load(std::memory_order_acquire)) break;
+
+            // Signed offset (negative if wake overshot): absorbs OS timer jitter instead of drifting!
+            const auto now = std::chrono::steady_clock::now();
+            const double offset_s = std::chrono::duration<double>(announce - now).count();
+            if (auto* host = vr::VRServerDriverHost()) {
+                host->VsyncEvent(offset_s);
+            }
+
+            {
+                std::lock_guard<std::mutex> vlk(vsync_mu_);
+                vsync_last_tick_ = next;
+                vsync_has_last_tick_ = true;
+                auto advance = next + interval;
+                const auto after = std::chrono::steady_clock::now();
+                while (advance <= after) {
+                    advance += interval;
+                    ++vsync_skipped_;
+                }
+                vsync_next_ = advance;
+            }
+        }
+        std::lock_guard<std::mutex> vlk(vsync_mu_);
+        vsync_has_last_tick_ = false;
+    }
+
+    void EncodeWorkerLoop() {
+        while (true) {
+            EncodeJob job{};
+            {
+                std::unique_lock<std::mutex> jlk(job_mu_);
+                job_cv_.wait(jlk, [this] { return job_pending_ || worker_stop_; });
+                if (worker_stop_) break;
+                job = pending_job_;
+                pending_job_.wait_fds[0] = -1;
+                pending_job_.wait_fds[1] = -1;
+                job_pending_ = false;
+            }
+
+            const auto interval = GetVsyncInterval();
+            const auto age_limit = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::duration<double, std::nano>(interval.count() * kJobAgeLimitFrames));
+            if (std::chrono::steady_clock::now() - job.enqueue_tp > age_limit) {
+                CloseWaitFds(job.wait_fds);
+                continue;
+            }
+
+            // Bounded poll on writer dma-buf sync_file fences (if supported by GPU driver).
+            if (job.wait_fds[0] >= 0 || job.wait_fds[1] >= 0) {
+                bool drop_fds = gpu_wait_poll_disarmed_;
+                if (!drop_fds) {
+                    struct pollfd pfds[2]{};
+                    nfds_t count = 0;
+                    for (int e = 0; e < 2; ++e) {
+                        if (job.wait_fds[e] >= 0) {
+                            pfds[count].fd = job.wait_fds[e];
+                            pfds[count].events = POLLIN;
+                            ++count;
+                        }
+                    }
+                    const auto deadline = std::chrono::steady_clock::now() + interval * kGpuWaitPollCapFrames;
+                    bool all_signaled = false;
+                    while (!all_signaled) {
+                        const int rem_ms = static_cast<int>(
+                            std::chrono::duration_cast<std::chrono::milliseconds>(
+                                deadline - std::chrono::steady_clock::now()).count());
+                        if (rem_ms < 0) break;
+                        if (::poll(pfds, count, rem_ms) <= 0) break;
+                        all_signaled = true;
+                        for (nfds_t i = 0; i < count; ++i) {
+                            if ((pfds[i].revents & POLLIN) == 0) {
+                                all_signaled = false;
+                            }
+                        }
+                    }
+                    if (all_signaled) {
+                        gpu_wait_consec_timeouts_ = 0;
+                    } else if (++gpu_wait_consec_timeouts_ >= kGpuWaitDisarmThreshold) {
+                        gpu_wait_poll_disarmed_ = true;
+                        if (auto* log = vr::VRDriverLog()) {
+                            log->Log("[pico_linux] EncodeWorker: writer fence poll timed out 30x; disarming\n");
+                        }
+                    }
+                }
+                CloseWaitFds(job.wait_fds);
+            }
+
+            // Guard sleep on the worker thread (off vrcompositor's thread!): SteamVR Linux
+            // vrcompositor's own scene writes carry detached placeholder fences (and NVIDIA
+            // OPAQUE_FD has no dma-buf sync_file), so a brief guard sleep guarantees the GPU
+            // render into the eye textures has 100% completed before our Vulkan AADT shader reads!
+            if (kGuardSleepMs > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(kGuardSleepMs));
+            }
+            if (worker_stop_) break;
+
+            // Hold ONLY `enc_mu_` during Vulkan AADT + NVENC + socket send so SubmitLayer(),
+            // GetNextSwapTextureSetIndex(), and Present() on vrcompositor's thread NEVER block!
+            std::lock_guard<std::mutex> elk(enc_mu_);
+            if (dp_out_.IsActive()) {
+                dp_out_.Shutdown();
+            }
+            ProcessEncodeJobLocked(job);
+        }
+    }
+
+    void ProcessEncodeJobLocked(const EncodeJob& job) {
+        ImportedTex tl_copy{};
+        ImportedTex tr_copy{};
+        {
+            std::lock_guard<std::mutex> plk(present_mu_);
+            if (!ready_ || job.generation != swap_generation_) return;
+            auto it_l = textures_.find(job.left_handle);
+            auto it_r = textures_.find(job.right_handle);
+            if (it_l == textures_.end() || it_r == textures_.end()) return;
+            tl_copy = it_l->second;
+            tr_copy = it_r->second;
+        }
         if (fence_in_flight_) {
             if (pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
                 return;
             }
             fence_in_flight_ = false;
         }
+        const ImportedTex* tl = &tl_copy;
+        const ImportedTex* tr = &tr_copy;
 
-        // Select the primary layer that has valid imported textures for both eyes
-        const SubmittedLayer* active = nullptr;
-        const ImportedTex* tl = nullptr;
-        const ImportedTex* tr = nullptr;
-        for (const auto& layer : layers) {
-            auto it_l = textures_.find(layer.left);
-            auto it_r = textures_.find(layer.right);
-            if (it_l != textures_.end() && it_r != textures_.end()) {
-                active = &layer;
-                tl = &it_l->second;
-                tr = &it_r->second;
-                break;
-            }
-        }
-        if (!active || !tl || !tr) return;
-
-        // Zero-copy Linux DP-VR Direct Mode path: render directly into DisplayPort 5176x2804@90Hz
-        // swapchain with official AADT packing + 457-bit in-frame metadata (bypasses SHM & NVENC!).
-        uint32_t cur_dp_mode = 0;
-        uint32_t cur_dp_rot = 0;
-        pico_dp::DpEyeMetadata cur_meta_l{};
-        pico_dp::DpEyeMetadata cur_meta_r{};
-        {
-            std::lock_guard<std::mutex> dlk(dp_meta_mu_);
-            cur_dp_mode = dp_mode_;
-            cur_dp_rot = dp_rotation_;
-            cur_meta_l = dp_meta_left_;
-            cur_meta_r = dp_meta_right_;
-        }
-        if (cur_dp_mode > 0 && has_graphics_queue_) {
-            if (dp_out_.EnsureActive()) {
-                uint32_t fidx = ++dp_frame_index_;
-                cur_meta_l.frame_index = fidx;
-                cur_meta_r.frame_index = fidx;
-                if (dp_out_.PresentDirect(cmd_buf_, fence_,
-                                          tl->image, tl->format, active->left_bounds,
-                                          tr->image, tr->format, active->right_bounds,
-                                          cur_meta_l, cur_meta_r,
-                                          static_cast<int32_t>(cur_dp_mode),
-                                          static_cast<int32_t>(cur_dp_rot))) {
-                    fence_in_flight_ = true;
-                    return;
-                }
-            }
-            // In DP-VR mode no streaming video channels exist; skip SHM copy while waiting for DP cable.
-            return;
-        } else if (dp_out_.IsActive()) {
-            dp_out_.Shutdown();
-        }
-        if (!shm_ptr_) return;
+        const uint32_t cur_enc_codec = job.enc_codec;
+        const uint32_t cur_enc_bitrate_kbps = job.enc_bitrate_kbps;
+        const uint32_t cur_enc_fps = job.enc_fps;
+        const uint32_t cur_idr_seq = job.idr_seq;
+        const pico_dp::DpEyeMetadata& cur_meta_l = job.meta_l;
+        const pico_dp::DpEyeMetadata& cur_meta_r = job.meta_r;
+        const EncodeJob* active = &job;
 
         auto span_dim = [](uint32_t full, float mn, float mx) -> uint32_t {
             float span = std::fabs(std::clamp(mx, 0.0f, 1.0f) - std::clamp(mn, 0.0f, 1.0f));
@@ -550,13 +1212,21 @@ public:
         uint32_t src_eye_h = std::min(l_h, r_h);
         if (src_eye_w < 4 || src_eye_h < 4) return;
 
-        // If SteamVR renders above our encoder's target resolution (e.g. 6xxx+ per-eye SSAA),
-        // downscale on the GPU via vkCmdBlitImage before PCIe readback so bandwidth stays fast.
-        uint32_t eye_w = src_eye_w;
-        uint32_t eye_h = src_eye_h;
+        // Streaming mode: HMD `AADTModuleGLES` (`PipeConfig[0] = 4`) ALWAYS runs ET-AADT +
+        // `CalculateExpansionUV` expansion on incoming video frames. Pre-compressing each eye on
+        // the GPU with the exact mathematical inverse (`stream_aadt.frag`) both eliminates lens
+        // warp/magnification distortion AND reduces pixel count by 4x (5.76x for render_w >= 3000)
+        // while preserving 1:1 native sharpness in the fovea!
         const uint32_t tgt_w = target_eye_w_.load(std::memory_order_relaxed);
         const uint32_t tgt_h = target_eye_h_.load(std::memory_order_relaxed);
-        if (tgt_w >= 320 && tgt_h >= 320 && (eye_w > tgt_w || eye_h > tgt_h)) {
+        const uint32_t render_w = (tgt_w >= 320) ? tgt_w : src_eye_w;
+        const uint32_t render_h = (tgt_h >= 320) ? tgt_h : src_eye_h;
+        const bool aadt_large = (render_w >= kAadtHighResThreshold);
+        const bool can_aadt = has_graphics_queue_ && EnsureStreamAadtPipelineLocked();
+
+        uint32_t eye_w = can_aadt ? CalcStreamAadtDim(render_w, aadt_large) : src_eye_w;
+        uint32_t eye_h = can_aadt ? CalcStreamAadtDim(render_h, aadt_large) : src_eye_h;
+        if (!can_aadt && tgt_w >= 320 && tgt_h >= 320 && (eye_w > tgt_w || eye_h > tgt_h)) {
             eye_w = std::min(eye_w, tgt_w) & ~1u;
             eye_h = std::min(eye_h, tgt_h) & ~1u;
         }
@@ -571,31 +1241,88 @@ public:
         uint32_t stride = total_w * 4u;
         if (eye_w < 4 || eye_h < 4 || bytes > kShmSlotCapacity) return;
 
-        // Determine if we must blit-convert into our RGBA8 resolve image (for R16G16B16A16_SFLOAT,
-        // non-identity UV bounds / vertical flips, GPU downscaling, shared SBS texture, or mismatched formats).
+        // Lock ET-AADT warp center to exact (0.5, 0.5), where near_gaze_border=0.3125 (k=12)
+        // and far_gaze_border=0.6875 (k=20) align identically with HMD `MeshUtils` 32x32 vertices
+        // (zero mesh seam error and zero eye-tracker latency/swimming distortion).
+        const float used_gaze_l[2] = {0.5f, 0.5f};
+        const float used_gaze_r[2] = {0.5f, 0.5f};
+
+        // Zero-copy in-VRAM Vulkan -> CUDA -> NVENC direct hardware encoding path!
+        // Eliminates FFmpeg subprocesses, OS pipes, and all 6 CPU pixel copies.
+        const bool try_nvenc =
+            can_aadt && (cur_enc_codec >= 1 && cur_enc_codec <= 3) &&
+            EnsureNvencExportLocked(eye_w, eye_h, cur_enc_fps, cur_enc_codec, cur_enc_bitrate_kbps);
+        const uint32_t res_w = try_nvenc ? eye_w : total_w;
+        const uint32_t res_h = try_nvenc ? (eye_h * 2u) : eye_h;
+
+        if (!try_nvenc && !shm_ptr_) return;
+
+        // Determine if we run GPU AADT shader pass, fallback blit, or direct 4-BPP copy
         auto is_identity_bounds = [](const vr::VRTextureBounds_t& b) {
             return std::fabs(b.uMin - 0.0f) < 1e-4f && std::fabs(b.uMax - 1.0f) < 1e-4f &&
                    std::fabs(b.vMin - 0.0f) < 1e-4f && std::fabs(b.vMax - 1.0f) < 1e-4f;
         };
         const bool same_image = (tl->image == tr->image);
         const bool resized = (eye_w != src_eye_w) || (eye_h != src_eye_h);
+
+        VkImageView view_l = VK_NULL_HANDLE;
+        VkImageView view_r = VK_NULL_HANDLE;
+        bool use_aadt = false;
+        if (can_aadt && EnsureResolveImageLocked(res_w, res_h) && resolve_fb_ != VK_NULL_HANDLE) {
+            view_l = GetOrCreateStreamEyeViewLocked(tl->image, tl->format);
+            view_r = GetOrCreateStreamEyeViewLocked(tr->image, tr->format);
+            use_aadt = (view_l != VK_NULL_HANDLE && view_r != VK_NULL_HANDLE);
+        }
+        const bool use_nvenc = try_nvenc && use_aadt;
+
         const bool need_blit =
-            same_image || resized ||
-            !Is4BppFormat(tl->format) || !Is4BppFormat(tr->format) ||
-            (IsBgraFormat(tl->format) != IsBgraFormat(tr->format)) ||
-            !is_identity_bounds(active->left_bounds) || !is_identity_bounds(active->right_bounds);
+            !use_aadt &&
+            (same_image || resized ||
+             !Is4BppFormat(tl->format) || !Is4BppFormat(tr->format) ||
+             (IsBgraFormat(tl->format) != IsBgraFormat(tr->format)) ||
+             !is_identity_bounds(active->left_bounds) || !is_identity_bounds(active->right_bounds));
 
         const bool use_blit = need_blit && has_graphics_queue_ && pfn_cmd_blit_img_ &&
                               EnsureResolveImageLocked(total_w, eye_h);
-        if (!use_blit && (resized || !Is4BppFormat(tl->format) || !Is4BppFormat(tr->format))) {
-            // Never fall back to a 4-BPP direct copy for resized or non-4BPP textures
+        if (!use_aadt && !use_blit && (resized || !Is4BppFormat(tl->format) || !Is4BppFormat(tr->format))) {
             return;
         }
-        if (!use_blit && (eye_w > tl->width || eye_h > tl->height || eye_w > tr->width || eye_h > tr->height)) {
+        if (!use_aadt && !use_blit && (eye_w > tl->width || eye_h > tl->height || eye_w > tr->width || eye_h > tr->height)) {
             return;
         }
 
-        if (!EnsureStagingLocked(bytes)) return;
+        if (!logged_first_present_) {
+            logged_first_present_ = true;
+            if (auto* log = vr::VRDriverLog()) {
+                char msg[384];
+                std::snprintf(
+                    msg, sizeof(msg),
+                    "[pico_linux] Present first frame: tl=%ux%u(fmt=%d) tr=%ux%u render=%ux%u eye=%ux%u aadt=%d(large=%d) nvenc=%d(codec=%u,%ukbps) blit=%d raw_gazeL=[%.3f,%.3f] raw_gazeR=[%.3f,%.3f]\n",
+                    tl->width, tl->height, static_cast<int>(tl->format),
+                    tr->width, tr->height, render_w, render_h, eye_w, eye_h,
+                    use_aadt ? 1 : 0, aadt_large ? 1 : 0,
+                    use_nvenc ? 1 : 0, cur_enc_codec, cur_enc_bitrate_kbps, use_blit ? 1 : 0,
+                    cur_meta_l.gaze[0], cur_meta_l.gaze[1], cur_meta_r.gaze[0], cur_meta_r.gaze[1]);
+                log->Log(msg);
+            }
+        }
+        if (!use_nvenc && !EnsureStagingLocked(bytes)) return;
+
+        if (use_aadt) {
+            VkDescriptorImageInfo dii[2]{};
+            dii[0] = {aadt_sampler_, view_l, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            dii[1] = {aadt_sampler_, view_r, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkWriteDescriptorSet writes[2]{};
+            for (int i = 0; i < 2; ++i) {
+                writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[i].dstSet = aadt_dsets_[i];
+                writes[i].dstBinding = 0;
+                writes[i].descriptorCount = 1;
+                writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                writes[i].pImageInfo = &dii[i];
+            }
+            pfn_update_desc_(device_, 2, writes, 0, nullptr);
+        }
 
         pfn_reset_fences_(device_, 1, &fence_);
         pfn_reset_cmd_buf_(cmd_buf_, 0);
@@ -605,26 +1332,109 @@ public:
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         pfn_begin_cmd_buf_(cmd_buf_, &bi);
 
-        // Cross-process OPAQUE_FD acquire + transition to TRANSFER_SRC_OPTIMAL (deduplicated if same image)
+        // Cross-process OPAQUE_FD acquire + transition for sampling or transfer
         const uint32_t barrier_count = same_image ? 1u : 2u;
+        const VkImageLayout work_layout =
+            use_aadt ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        const VkAccessFlags work_access =
+            use_aadt ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_TRANSFER_READ_BIT;
+        const VkPipelineStageFlags work_stage =
+            use_aadt ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT;
+
         VkImageMemoryBarrier to_src[2]{};
         VkImage imgs[2] = {tl->image, tr->image};
         for (uint32_t i = 0; i < barrier_count; ++i) {
             to_src[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
             to_src[i].srcAccessMask = 0;
-            to_src[i].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            to_src[i].dstAccessMask = work_access;
             to_src[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-            to_src[i].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            to_src[i].newLayout = work_layout;
             to_src[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
             to_src[i].dstQueueFamilyIndex = queue_family_;
             to_src[i].image = imgs[i];
             to_src[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         }
         pfn_cmd_barrier_(cmd_buf_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, barrier_count, to_src);
+                         work_stage, 0, 0, nullptr, 0, nullptr, barrier_count, to_src);
 
         uint32_t out_shm_format = 1u; // RGBA8
-        if (use_blit) {
+        if (use_aadt) {
+            auto needs_srgb_decode = [](VkFormat f) -> int32_t {
+                // UNORM 8-bit images hold sRGB bytes directly; convert to linear before SRGB RT
+                return (f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_B8G8R8A8_UNORM ||
+                        f == VK_FORMAT_A8B8G8R8_UNORM_PACK32)
+                           ? 1
+                           : 0;
+            };
+            auto sanitize_bounds = [](const vr::VRTextureBounds_t& b, float out[4]) {
+                bool valid_u = std::fabs(b.uMax - b.uMin) > 1e-4f;
+                bool valid_v = std::fabs(b.vMax - b.vMin) > 1e-4f;
+                out[0] = valid_u ? b.uMin : 0.0f;
+                out[1] = valid_u ? b.uMax : 1.0f;
+                out[2] = valid_v ? b.vMin : 0.0f;
+                out[3] = valid_v ? b.vMax : 1.0f;
+            };
+
+            VkRenderPassBeginInfo rpbi{};
+            rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+            rpbi.renderPass = aadt_rp_;
+            rpbi.framebuffer = resolve_fb_;
+            rpbi.renderArea = {{0, 0}, {res_w, res_h}};
+            pfn_cmd_begin_rp_(cmd_buf_, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+            pfn_cmd_bind_pipe_(cmd_buf_, VK_PIPELINE_BIND_POINT_GRAPHICS, aadt_pipe_);
+
+            // Left eye -> [0..eye_w, 0..eye_h]
+            VkViewport vp_l{0.0f, 0.0f, static_cast<float>(eye_w), static_cast<float>(eye_h), 0.0f, 1.0f};
+            VkRect2D sc_l{{0, 0}, {eye_w, eye_h}};
+            pfn_cmd_set_vp_(cmd_buf_, 0, 1, &vp_l);
+            pfn_cmd_set_sc_(cmd_buf_, 0, 1, &sc_l);
+            pfn_cmd_bind_desc_(cmd_buf_, VK_PIPELINE_BIND_POINT_GRAPHICS, aadt_pipe_layout_,
+                               0, 1, &aadt_dsets_[0], 0, nullptr);
+            StreamAadtPush pc_l{};
+            sanitize_bounds(active->left_bounds, pc_l.bounds);
+            pc_l.gaze[0] = used_gaze_l[0];
+            pc_l.gaze[1] = used_gaze_l[1];
+            pc_l.large_size = aadt_large ? 1 : 0;
+            pc_l.decode_srgb = needs_srgb_decode(tl->format);
+            pfn_cmd_push_const_(cmd_buf_, aadt_pipe_layout_, VK_SHADER_STAGE_FRAGMENT_BIT,
+                                0, sizeof(pc_l), &pc_l);
+            pfn_cmd_draw_(cmd_buf_, 3, 1, 0, 0);
+
+            // Right eye -> stacked [0..eye_w, eye_h..2*eye_h] for NVENC contiguous VRAM,
+            // or side-by-side [eye_w..2*eye_w, 0..eye_h] for SHM fallback!
+            const float rx_f = use_nvenc ? 0.0f : static_cast<float>(eye_w);
+            const float ry_f = use_nvenc ? static_cast<float>(eye_h) : 0.0f;
+            const int32_t rx_i = use_nvenc ? 0 : static_cast<int32_t>(eye_w);
+            const int32_t ry_i = use_nvenc ? static_cast<int32_t>(eye_h) : 0;
+            VkViewport vp_r{rx_f, ry_f, static_cast<float>(eye_w), static_cast<float>(eye_h), 0.0f, 1.0f};
+            VkRect2D sc_r{{rx_i, ry_i}, {eye_w, eye_h}};
+            pfn_cmd_set_vp_(cmd_buf_, 0, 1, &vp_r);
+            pfn_cmd_set_sc_(cmd_buf_, 0, 1, &sc_r);
+            pfn_cmd_bind_desc_(cmd_buf_, VK_PIPELINE_BIND_POINT_GRAPHICS, aadt_pipe_layout_,
+                               0, 1, &aadt_dsets_[1], 0, nullptr);
+            StreamAadtPush pc_r{};
+            sanitize_bounds(active->right_bounds, pc_r.bounds);
+            pc_r.gaze[0] = used_gaze_r[0];
+            pc_r.gaze[1] = used_gaze_r[1];
+            pc_r.large_size = aadt_large ? 1 : 0;
+            pc_r.decode_srgb = needs_srgb_decode(tr->format);
+            pfn_cmd_push_const_(cmd_buf_, aadt_pipe_layout_, VK_SHADER_STAGE_FRAGMENT_BIT,
+                                0, sizeof(pc_r), &pc_r);
+            pfn_cmd_draw_(cmd_buf_, 3, 1, 0, 0);
+
+            pfn_cmd_end_rp_(cmd_buf_);
+
+            // RenderPass finalLayout is VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL (with external subpass dep)
+            VkBufferImageCopy reg{};
+            reg.bufferOffset = 0;
+            reg.bufferRowLength = res_w;
+            reg.bufferImageHeight = res_h;
+            reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            reg.imageExtent = {res_w, res_h, 1};
+            pfn_cmd_copy_img_to_buf_(cmd_buf_, resolve_img_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                     use_nvenc ? nvenc_export_buf_ : staging_buf_, 1, &reg);
+            out_shm_format = 1u; // resolve_img_ is VK_FORMAT_R8G8B8A8_SRGB
+        } else if (use_blit) {
             VkImageMemoryBarrier res_to_dst{};
             res_to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
             res_to_dst.srcAccessMask = 0;
@@ -692,7 +1502,7 @@ public:
             reg.imageExtent = {total_w, eye_h, 1};
             pfn_cmd_copy_img_to_buf_(cmd_buf_, resolve_img_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                      staging_buf_, 1, &reg);
-            out_shm_format = 1u; // resolve_img_ is always VK_FORMAT_R8G8B8A8_UNORM
+            out_shm_format = 1u;
         } else {
             // Direct 4-BPP copy: Left eye to [0..eye_w) and Right eye to [eye_w..2*eye_w)
             VkBufferImageCopy reg_l{};
@@ -715,16 +1525,16 @@ public:
         VkImageMemoryBarrier to_gen[2]{};
         for (uint32_t i = 0; i < barrier_count; ++i) {
             to_gen[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            to_gen[i].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            to_gen[i].srcAccessMask = work_access;
             to_gen[i].dstAccessMask = 0;
-            to_gen[i].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            to_gen[i].oldLayout = work_layout;
             to_gen[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
             to_gen[i].srcQueueFamilyIndex = queue_family_;
             to_gen[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
             to_gen[i].image = imgs[i];
             to_gen[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         }
-        pfn_cmd_barrier_(cmd_buf_, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        pfn_cmd_barrier_(cmd_buf_, work_stage,
                          VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, barrier_count, to_gen);
 
         pfn_end_cmd_buf_(cmd_buf_);
@@ -733,6 +1543,7 @@ public:
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cmd_buf_;
+        auto t_submit = std::chrono::steady_clock::now();
         if (pfn_queue_submit_(queue_, 1, &si, fence_) != VK_SUCCESS) return;
         fence_in_flight_ = true;
 
@@ -741,8 +1552,54 @@ public:
             return;
         }
         fence_in_flight_ = false;
+        auto t_fenced = std::chrono::steady_clock::now();
 
-        // Publish stereo frame into vr-frames.shm using parity-normalized seqlock
+        if (use_nvenc) {
+            if (!EnsureEncodedSockLocked()) return;
+            const int64_t cap_ns = NowNs();
+            const int64_t vk_aadt_us =
+                std::chrono::duration_cast<std::chrono::microseconds>(t_fenced - t_submit).count();
+            const int64_t enc_start_ms = NowEpochMs();
+            auto t_enc_begin = std::chrono::steady_clock::now();
+            bool need_idr = (cur_idr_seq != last_idr_seq_) || (enc_frame_index_ == 0) || enc_sock_reconnected_;
+            last_idr_seq_ = cur_idr_seq;
+            enc_sock_reconnected_ = false;
+            uint32_t fidx = ++enc_frame_index_;
+            if (fidx == 0) fidx = ++enc_frame_index_;
+
+            bool idr_l = false, idr_r = false;
+            bool ok_l = nvenc_.EncodeEye(0, need_idr, nal_buf_l_, idr_l);
+            bool ok_r = ok_l && nvenc_.EncodeEye(1, need_idr, nal_buf_r_, idr_r);
+            const int64_t enc_finish_ms = NowEpochMs();
+            auto t_enc_end = std::chrono::steady_clock::now();
+
+            if (ok_l && ok_r) {
+                SendEncodedEyeLocked(0, fidx, cur_enc_codec, eye_w, eye_h, idr_l,
+                                     active->pose_rot, active->pose_pos, used_gaze_l,
+                                     active->pose_ts_ns, cap_ns, enc_start_ms, enc_finish_ms,
+                                     nal_buf_l_);
+                SendEncodedEyeLocked(1, fidx, cur_enc_codec, eye_w, eye_h, idr_r,
+                                     active->pose_rot, active->pose_pos, used_gaze_r,
+                                     active->pose_ts_ns, cap_ns, enc_start_ms, enc_finish_ms,
+                                     nal_buf_r_);
+            }
+            if (timing_log_count_ < 5) {
+                ++timing_log_count_;
+                auto enc_us = std::chrono::duration_cast<std::chrono::microseconds>(t_enc_end - t_enc_begin).count();
+                if (auto* log = vr::VRDriverLog()) {
+                    char msg[224];
+                    std::snprintf(msg, sizeof(msg),
+                                  "[pico_linux] Direct NVENC #%u (Worker): vk_aadt=%lldus nvenc_2eye=%lldus L=%zuB R=%zuB idr=%d\n",
+                                  timing_log_count_, static_cast<long long>(vk_aadt_us),
+                                  static_cast<long long>(enc_us), nal_buf_l_.size(), nal_buf_r_.size(),
+                                  (idr_l || idr_r) ? 1 : 0);
+                    log->Log(msg);
+                }
+            }
+            return;
+        }
+
+        // Fallback SHM path (non-NVIDIA GPUs)
         auto* hdr = reinterpret_cast<ShmFrameHeader*>(shm_ptr_);
         hdr->magic = kShmMagic;
         hdr->version = 1;
@@ -754,11 +1611,28 @@ public:
         hdr->stride = stride;
         hdr->format = out_shm_format;
         hdr->timestamp_ns = NowNs();
+        hdr->left_gaze[0] = used_gaze_l[0];
+        hdr->left_gaze[1] = used_gaze_l[1];
+        hdr->right_gaze[0] = used_gaze_r[0];
+        hdr->right_gaze[1] = used_gaze_r[1];
         std::memcpy(shm_ptr_ + kShmHeaderSize, staging_mapped_, bytes);
         hdr->seq.store(seq + 2, std::memory_order_release); // even = stable
-    }
+        auto t_copied = std::chrono::steady_clock::now();
 
-private:
+        if (timing_log_count_ < 5) {
+            ++timing_log_count_;
+            auto wait_us = std::chrono::duration_cast<std::chrono::microseconds>(t_fenced - t_submit).count();
+            auto copy_us = std::chrono::duration_cast<std::chrono::microseconds>(t_copied - t_fenced).count();
+            if (auto* log = vr::VRDriverLog()) {
+                char msg[192];
+                std::snprintf(msg, sizeof(msg),
+                              "[pico_linux] Present timing #%u: gpu_wait=%lldus shm_memcpy=%lldus bytes=%zu\n",
+                              timing_log_count_, static_cast<long long>(wait_us),
+                              static_cast<long long>(copy_us), bytes);
+                log->Log(msg);
+            }
+        }
+    }
     bool InitLocked() {
         OpenShm();
 
@@ -835,7 +1709,7 @@ private:
             }
         }
 
-        // Capture adapter LUID if available so vrcompositor matches our GPU
+        // Capture adapter LUID & UUID so vrcompositor & CUDA match our exact physical GPU
         if (pfn_get_phys_props2_) {
             VkPhysicalDeviceIDProperties id_props{};
             id_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
@@ -847,6 +1721,8 @@ private:
                 std::memcpy(&adapter_luid_, id_props.deviceLUID, sizeof(adapter_luid_));
                 has_luid_ = true;
             }
+            std::memcpy(vk_uuid_, id_props.deviceUUID, 16);
+            has_uuid_ = true;
         }
 
         pfn_get_mem_props_(phys_, &mem_props_);
@@ -951,8 +1827,11 @@ private:
         }
         fence_in_flight_ = false;
         dp_out_.Shutdown();
+        DestroyNvencExportLocked();
+        CloseEncodedSockLocked();
         DestroyAllTexturesLocked();
         DestroyResolveImageLocked();
+        DestroyStreamAadtLocked();
         DestroyStagingLocked();
         if (device_) {
             if (fence_ && pfn_destroy_fence_) pfn_destroy_fence_(device_, fence_, nullptr);
@@ -1093,6 +1972,11 @@ private:
         auto it = textures_.find(h);
         if (it != textures_.end()) {
             dp_out_.NotifyImportedImageDestroyed(it->second.image);
+            DestroyStreamEyeViewLocked(it->second.image);
+            if (it->second.sync_fd >= 0) {
+                ::close(it->second.sync_fd);
+                it->second.sync_fd = -1;
+            }
             if (device_) {
                 if (it->second.image && pfn_destroy_image_)
                     pfn_destroy_image_(device_, it->second.image, nullptr);
@@ -1110,6 +1994,11 @@ private:
         auto* ipc = vr::VRIPCResourceManager();
         for (auto& [h, tex] : textures_) {
             dp_out_.NotifyImportedImageDestroyed(tex.image);
+            DestroyStreamEyeViewLocked(tex.image);
+            if (tex.sync_fd >= 0) {
+                ::close(tex.sync_fd);
+                tex.sync_fd = -1;
+            }
             if (device_) {
                 if (tex.image && pfn_destroy_image_) pfn_destroy_image_(device_, tex.image, nullptr);
                 if (tex.memory && pfn_free_mem_) pfn_free_mem_(device_, tex.memory, nullptr);
@@ -1122,6 +2011,272 @@ private:
         swap_sets_.clear();
     }
 
+    bool EnsureStreamAadtPipelineLocked() {
+        if (aadt_ready_) return true;
+        if (aadt_failed_ || !device_ || !has_graphics_queue_) return false;
+        if (!pfn_create_img_view_ || !pfn_destroy_img_view_ || !pfn_create_sampler_ ||
+            !pfn_destroy_sampler_ || !pfn_create_shader_ || !pfn_destroy_shader_ ||
+            !pfn_create_rp_ || !pfn_destroy_rp_ || !pfn_create_fb_ || !pfn_destroy_fb_ ||
+            !pfn_create_dsl_ || !pfn_destroy_dsl_ || !pfn_create_desc_pool_ ||
+            !pfn_destroy_desc_pool_ || !pfn_alloc_desc_ || !pfn_update_desc_ ||
+            !pfn_create_pipe_layout_ || !pfn_destroy_pipe_layout_ || !pfn_create_gfx_pipes_ ||
+            !pfn_destroy_pipe_ || !pfn_cmd_begin_rp_ || !pfn_cmd_end_rp_ ||
+            !pfn_cmd_bind_pipe_ || !pfn_cmd_bind_desc_ || !pfn_cmd_push_const_ ||
+            !pfn_cmd_set_vp_ || !pfn_cmd_set_sc_ || !pfn_cmd_draw_) {
+            aadt_failed_ = true;
+            return false;
+        }
+
+        VkSamplerCreateInfo sci{};
+        sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        sci.magFilter = VK_FILTER_LINEAR;
+        sci.minFilter = VK_FILTER_LINEAR;
+        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        if (pfn_create_sampler_(device_, &sci, nullptr, &aadt_sampler_) != VK_SUCCESS) {
+            DestroyStreamAadtLocked();
+            aadt_failed_ = true;
+            return false;
+        }
+
+        VkDescriptorSetLayoutBinding bnd{};
+        bnd.binding = 0;
+        bnd.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        bnd.descriptorCount = 1;
+        bnd.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        VkDescriptorSetLayoutCreateInfo dslci{};
+        dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dslci.bindingCount = 1;
+        dslci.pBindings = &bnd;
+        if (pfn_create_dsl_(device_, &dslci, nullptr, &aadt_dsl_) != VK_SUCCESS) {
+            DestroyStreamAadtLocked();
+            aadt_failed_ = true;
+            return false;
+        }
+
+        VkDescriptorPoolSize pool_sz{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2};
+        VkDescriptorPoolCreateInfo dpci{};
+        dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        dpci.maxSets = 2;
+        dpci.poolSizeCount = 1;
+        dpci.pPoolSizes = &pool_sz;
+        if (pfn_create_desc_pool_(device_, &dpci, nullptr, &aadt_desc_pool_) != VK_SUCCESS) {
+            DestroyStreamAadtLocked();
+            aadt_failed_ = true;
+            return false;
+        }
+
+        VkDescriptorSetLayout dsls[2] = {aadt_dsl_, aadt_dsl_};
+        VkDescriptorSetAllocateInfo dsai{};
+        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dsai.descriptorPool = aadt_desc_pool_;
+        dsai.descriptorSetCount = 2;
+        dsai.pSetLayouts = dsls;
+        if (pfn_alloc_desc_(device_, &dsai, aadt_dsets_) != VK_SUCCESS) {
+            DestroyStreamAadtLocked();
+            aadt_failed_ = true;
+            return false;
+        }
+
+        VkAttachmentDescription att{};
+        att.format = VK_FORMAT_R8G8B8A8_SRGB;
+        att.samples = VK_SAMPLE_COUNT_1_BIT;
+        att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        att.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+
+        VkAttachmentReference cref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription sub{};
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.colorAttachmentCount = 1;
+        sub.pColorAttachments = &cref;
+
+        VkSubpassDependency dep{};
+        dep.srcSubpass = 0;
+        dep.dstSubpass = VK_SUBPASS_EXTERNAL;
+        dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep.dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        dep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        dep.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+
+        VkRenderPassCreateInfo rpci{};
+        rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        rpci.attachmentCount = 1;
+        rpci.pAttachments = &att;
+        rpci.subpassCount = 1;
+        rpci.pSubpasses = &sub;
+        rpci.dependencyCount = 1;
+        rpci.pDependencies = &dep;
+        if (pfn_create_rp_(device_, &rpci, nullptr, &aadt_rp_) != VK_SUCCESS) {
+            DestroyStreamAadtLocked();
+            aadt_failed_ = true;
+            return false;
+        }
+
+        VkPushConstantRange pcr{};
+        pcr.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        pcr.offset = 0;
+        pcr.size = sizeof(StreamAadtPush);
+
+        VkPipelineLayoutCreateInfo plci{};
+        plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        plci.setLayoutCount = 1;
+        plci.pSetLayouts = &aadt_dsl_;
+        plci.pushConstantRangeCount = 1;
+        plci.pPushConstantRanges = &pcr;
+        if (pfn_create_pipe_layout_(device_, &plci, nullptr, &aadt_pipe_layout_) != VK_SUCCESS) {
+            DestroyStreamAadtLocked();
+            aadt_failed_ = true;
+            return false;
+        }
+
+        VkShaderModule vs = VK_NULL_HANDLE;
+        VkShaderModule fs = VK_NULL_HANDLE;
+        VkShaderModuleCreateInfo vsci{};
+        vsci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        vsci.codeSize = sizeof(kDpFullscreenVertSpv);
+        vsci.pCode = kDpFullscreenVertSpv;
+        VkShaderModuleCreateInfo fsci{};
+        fsci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        fsci.codeSize = kStreamAadtFragSpvSize;
+        fsci.pCode = kStreamAadtFragSpv;
+        if (pfn_create_shader_(device_, &vsci, nullptr, &vs) != VK_SUCCESS ||
+            pfn_create_shader_(device_, &fsci, nullptr, &fs) != VK_SUCCESS) {
+            if (vs) pfn_destroy_shader_(device_, vs, nullptr);
+            if (fs) pfn_destroy_shader_(device_, fs, nullptr);
+            DestroyStreamAadtLocked();
+            aadt_failed_ = true;
+            return false;
+        }
+
+        VkPipelineShaderStageCreateInfo stages[2]{};
+        stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        stages[0].module = vs;
+        stages[0].pName = "main";
+        stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].module = fs;
+        stages[1].pName = "main";
+
+        VkPipelineVertexInputStateCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        VkPipelineInputAssemblyStateCreateInfo ia{};
+        ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkPipelineViewportStateCreateInfo vp{};
+        vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        vp.viewportCount = 1;
+        vp.scissorCount = 1;
+        VkPipelineRasterizationStateCreateInfo rs{};
+        rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.cullMode = VK_CULL_MODE_NONE;
+        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{};
+        ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineColorBlendAttachmentState cba{};
+        cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                             VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        VkPipelineColorBlendStateCreateInfo cb{};
+        cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        cb.attachmentCount = 1;
+        cb.pAttachments = &cba;
+        VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo ds{};
+        ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+        ds.dynamicStateCount = 2;
+        ds.pDynamicStates = dyn;
+
+        VkGraphicsPipelineCreateInfo gpci{};
+        gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        gpci.stageCount = 2;
+        gpci.pStages = stages;
+        gpci.pVertexInputState = &vi;
+        gpci.pInputAssemblyState = &ia;
+        gpci.pViewportState = &vp;
+        gpci.pRasterizationState = &rs;
+        gpci.pMultisampleState = &ms;
+        gpci.pColorBlendState = &cb;
+        gpci.pDynamicState = &ds;
+        gpci.layout = aadt_pipe_layout_;
+        gpci.renderPass = aadt_rp_;
+        gpci.subpass = 0;
+
+        VkResult pr = pfn_create_gfx_pipes_(device_, VK_NULL_HANDLE, 1, &gpci, nullptr, &aadt_pipe_);
+        pfn_destroy_shader_(device_, vs, nullptr);
+        pfn_destroy_shader_(device_, fs, nullptr);
+        if (pr != VK_SUCCESS) {
+            DestroyStreamAadtLocked();
+            aadt_failed_ = true;
+            return false;
+        }
+        aadt_ready_ = true;
+        return true;
+    }
+
+    VkImageView GetOrCreateStreamEyeViewLocked(VkImage img, VkFormat fmt) {
+        auto it = stream_eye_views_.find(img);
+        if (it != stream_eye_views_.end()) return it->second;
+        if (!device_ || !pfn_create_img_view_) return VK_NULL_HANDLE;
+        VkImageViewCreateInfo ivci{};
+        ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        ivci.image = img;
+        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        ivci.format = fmt;
+        ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkImageView v = VK_NULL_HANDLE;
+        if (pfn_create_img_view_(device_, &ivci, nullptr, &v) != VK_SUCCESS) {
+            return VK_NULL_HANDLE;
+        }
+        stream_eye_views_[img] = v;
+        return v;
+    }
+
+    void DestroyStreamEyeViewLocked(VkImage img) {
+        auto it = stream_eye_views_.find(img);
+        if (it != stream_eye_views_.end()) {
+            if (device_ && it->second && pfn_destroy_img_view_) {
+                pfn_destroy_img_view_(device_, it->second, nullptr);
+            }
+            stream_eye_views_.erase(it);
+        }
+    }
+
+    void DestroyStreamAadtLocked() {
+        if (device_) {
+            for (auto& [img, v] : stream_eye_views_) {
+                if (v && pfn_destroy_img_view_) pfn_destroy_img_view_(device_, v, nullptr);
+            }
+            if (aadt_pipe_ && pfn_destroy_pipe_) pfn_destroy_pipe_(device_, aadt_pipe_, nullptr);
+            if (aadt_pipe_layout_ && pfn_destroy_pipe_layout_)
+                pfn_destroy_pipe_layout_(device_, aadt_pipe_layout_, nullptr);
+            if (aadt_rp_ && pfn_destroy_rp_) pfn_destroy_rp_(device_, aadt_rp_, nullptr);
+            if (aadt_desc_pool_ && pfn_destroy_desc_pool_)
+                pfn_destroy_desc_pool_(device_, aadt_desc_pool_, nullptr);
+            if (aadt_dsl_ && pfn_destroy_dsl_) pfn_destroy_dsl_(device_, aadt_dsl_, nullptr);
+            if (aadt_sampler_ && pfn_destroy_sampler_)
+                pfn_destroy_sampler_(device_, aadt_sampler_, nullptr);
+        }
+        stream_eye_views_.clear();
+        aadt_pipe_ = VK_NULL_HANDLE;
+        aadt_pipe_layout_ = VK_NULL_HANDLE;
+        aadt_rp_ = VK_NULL_HANDLE;
+        aadt_desc_pool_ = VK_NULL_HANDLE;
+        aadt_dsl_ = VK_NULL_HANDLE;
+        aadt_sampler_ = VK_NULL_HANDLE;
+        aadt_dsets_[0] = VK_NULL_HANDLE;
+        aadt_dsets_[1] = VK_NULL_HANDLE;
+        aadt_ready_ = false;
+    }
+
     bool EnsureResolveImageLocked(uint32_t w, uint32_t h) {
         if (resolve_img_ != VK_NULL_HANDLE && resolve_w_ == w && resolve_h_ == h) {
             return true;
@@ -1131,13 +2286,16 @@ private:
         VkImageCreateInfo ici{};
         ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         ici.imageType = VK_IMAGE_TYPE_2D;
-        ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+        // SteamVR swapchains are VK_FORMAT_R8G8B8A8_SRGB (43); resolving into SRGB keeps
+        // gamma-correct filtering and hardware Linear->sRGB encoding in AADT render pass.
+        ici.format = VK_FORMAT_R8G8B8A8_SRGB;
         ici.extent = {w, h, 1};
         ici.mipLevels = 1;
         ici.arrayLayers = 1;
         ici.samples = VK_SAMPLE_COUNT_1_BIT;
         ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ici.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ici.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
@@ -1161,6 +2319,27 @@ private:
             DestroyResolveImageLocked();
             return false;
         }
+        if (aadt_rp_ != VK_NULL_HANDLE && pfn_create_img_view_ && pfn_create_fb_) {
+            VkImageViewCreateInfo ivci{};
+            ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            ivci.image = resolve_img_;
+            ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            ivci.format = VK_FORMAT_R8G8B8A8_SRGB;
+            ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            if (pfn_create_img_view_(device_, &ivci, nullptr, &resolve_view_) == VK_SUCCESS) {
+                VkFramebufferCreateInfo fbci{};
+                fbci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+                fbci.renderPass = aadt_rp_;
+                fbci.attachmentCount = 1;
+                fbci.pAttachments = &resolve_view_;
+                fbci.width = w;
+                fbci.height = h;
+                fbci.layers = 1;
+                if (pfn_create_fb_(device_, &fbci, nullptr, &resolve_fb_) != VK_SUCCESS) {
+                    resolve_fb_ = VK_NULL_HANDLE;
+                }
+            }
+        }
         resolve_w_ = w;
         resolve_h_ = h;
         return true;
@@ -1168,9 +2347,13 @@ private:
 
     void DestroyResolveImageLocked() {
         if (device_) {
+            if (resolve_fb_ && pfn_destroy_fb_) pfn_destroy_fb_(device_, resolve_fb_, nullptr);
+            if (resolve_view_ && pfn_destroy_img_view_) pfn_destroy_img_view_(device_, resolve_view_, nullptr);
             if (resolve_img_ && pfn_destroy_image_) pfn_destroy_image_(device_, resolve_img_, nullptr);
             if (resolve_mem_ && pfn_free_mem_) pfn_free_mem_(device_, resolve_mem_, nullptr);
         }
+        resolve_fb_ = VK_NULL_HANDLE;
+        resolve_view_ = VK_NULL_HANDLE;
         resolve_img_ = VK_NULL_HANDLE;
         resolve_mem_ = VK_NULL_HANDLE;
         resolve_w_ = 0;
@@ -1190,12 +2373,28 @@ private:
 
         VkMemoryRequirements req{};
         pfn_get_buf_mem_reqs_(device_, staging_buf_, &req);
+        // Prefer HOST_CACHED system RAM for GPU->CPU readback! Without HOST_CACHED_BIT,
+        // NVIDIA picks uncached write-combining memory where 52 MB CPU memcpy takes ~120ms
+        // instead of ~1.5ms, starving both vrcompositor and vr-frames.shm readers.
         uint32_t mem_type = FindMemoryType(
             req.memoryTypeBits,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (mem_type == UINT32_MAX) {
+            mem_type = FindMemoryType(
+                req.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        }
         if (mem_type == UINT32_MAX) {
             DestroyStagingLocked();
             return false;
+        }
+        if (auto* log = vr::VRDriverLog()) {
+            char msg[160];
+            std::snprintf(msg, sizeof(msg),
+                          "[pico_linux] EnsureStagingLocked: bytes=%zu mem_type=%u flags=0x%x\n",
+                          bytes, mem_type, mem_props_.memoryTypes[mem_type].propertyFlags);
+            log->Log(msg);
         }
         VkMemoryAllocateInfo mai{};
         mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
@@ -1226,6 +2425,194 @@ private:
         staging_buf_ = VK_NULL_HANDLE;
         staging_mem_ = VK_NULL_HANDLE;
         staging_size_ = 0;
+    }
+
+    bool EnsureNvencExportLocked(uint32_t eye_w, uint32_t eye_h, uint32_t fps,
+                                 uint32_t codec, uint32_t bitrate_kbps) {
+        if (nvenc_disabled_) return false;
+        if (nvenc_.IsReady() && nvenc_.Width() == eye_w && nvenc_.Height() == eye_h &&
+            nvenc_.Codec() == codec && nvenc_.Fps() == fps &&
+            nvenc_.BitrateKbps() == bitrate_kbps && nvenc_export_buf_ != VK_NULL_HANDLE) {
+            return true;
+        }
+        DestroyNvencExportLocked();
+        if (!device_ || !pfn_get_mem_fd_ || !pfn_create_buf_ || !pfn_alloc_mem_ || !pfn_bind_buf_mem_) {
+            nvenc_disabled_ = true;
+            return false;
+        }
+
+        const uint64_t buf_bytes = static_cast<uint64_t>(eye_w) * static_cast<uint64_t>(eye_h) * 4ULL * 2ULL;
+        VkExternalMemoryBufferCreateInfo emb{};
+        emb.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+        emb.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.pNext = &emb;
+        bci.size = buf_bytes;
+        bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (pfn_create_buf_(device_, &bci, nullptr, &nvenc_export_buf_) != VK_SUCCESS) {
+            nvenc_disabled_ = true;
+            return false;
+        }
+
+        VkMemoryRequirements req{};
+        pfn_get_buf_mem_reqs_(device_, nvenc_export_buf_, &req);
+        uint32_t mem_type = FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (mem_type == UINT32_MAX) {
+            DestroyNvencExportLocked();
+            nvenc_disabled_ = true;
+            return false;
+        }
+
+        VkMemoryDedicatedAllocateInfo ded{};
+        ded.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+        ded.buffer = nvenc_export_buf_;
+
+        VkExportMemoryAllocateInfo exp{};
+        exp.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
+        exp.pNext = &ded;
+        exp.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.pNext = &exp;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = mem_type;
+        if (pfn_alloc_mem_(device_, &mai, nullptr, &nvenc_export_mem_) != VK_SUCCESS ||
+            pfn_bind_buf_mem_(device_, nvenc_export_buf_, nvenc_export_mem_, 0) != VK_SUCCESS) {
+            DestroyNvencExportLocked();
+            nvenc_disabled_ = true;
+            return false;
+        }
+
+        VkMemoryGetFdInfoKHR fg{};
+        fg.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
+        fg.memory = nvenc_export_mem_;
+        fg.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+        int fd = -1;
+        if (pfn_get_mem_fd_(device_, &fg, &fd) != VK_SUCCESS || fd < 0) {
+            DestroyNvencExportLocked();
+            nvenc_disabled_ = true;
+            return false;
+        }
+
+        std::string err;
+        if (!nvenc_.Init(vk_uuid_, has_uuid_, fd, req.size, buf_bytes,
+                         eye_w, eye_h, fps, codec, bitrate_kbps, &err)) {
+            if (fd >= 0) ::close(fd);
+            if (auto* log = vr::VRDriverLog()) {
+                char msg[256];
+                std::snprintf(msg, sizeof(msg),
+                              "[pico_linux] Direct NVENC init failed (%s); falling back to SHM\n",
+                              err.c_str());
+                log->Log(msg);
+            }
+            DestroyNvencExportLocked();
+            nvenc_disabled_ = true;
+            return false;
+        }
+
+        enc_frame_index_ = 0;
+        if (auto* log = vr::VRDriverLog()) {
+            char msg[224];
+            std::snprintf(msg, sizeof(msg),
+                          "[pico_linux] Zero-copy Vulkan->CUDA->NVENC active: 2x %ux%u@%ufps codec=%u bitrate=%ukbps/eye\n",
+                          eye_w, eye_h, fps, codec, bitrate_kbps);
+            log->Log(msg);
+        }
+        return true;
+    }
+
+    void DestroyNvencExportLocked() {
+        nvenc_.Shutdown();
+        if (device_) {
+            if (nvenc_export_buf_ && pfn_destroy_buf_)
+                pfn_destroy_buf_(device_, nvenc_export_buf_, nullptr);
+            if (nvenc_export_mem_ && pfn_free_mem_)
+                pfn_free_mem_(device_, nvenc_export_mem_, nullptr);
+        }
+        nvenc_export_buf_ = VK_NULL_HANDLE;
+        nvenc_export_mem_ = VK_NULL_HANDLE;
+    }
+
+    void CloseEncodedSockLocked() {
+        if (enc_sock_fd_ >= 0) {
+            ::close(enc_sock_fd_);
+            enc_sock_fd_ = -1;
+        }
+    }
+
+    bool EnsureEncodedSockLocked() {
+        if (enc_sock_fd_ >= 0) return true;
+        auto now = std::chrono::steady_clock::now();
+        if (now - last_enc_sock_try_ < std::chrono::milliseconds(200)) return false;
+        last_enc_sock_try_ = now;
+
+        int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd < 0) return false;
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::string path = GetEncodedSocketPath();
+        if (path.size() >= sizeof(addr.sun_path)) {
+            ::close(fd);
+            return false;
+        }
+        std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
+        if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            ::close(fd);
+            return false;
+        }
+        int sndbuf = 4 * 1024 * 1024;
+        ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+        timeval tv{0, 100000}; // 100ms send timeout so vrcompositor never deadlocks
+        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        enc_sock_fd_ = fd;
+        enc_sock_reconnected_ = true;
+        return true;
+    }
+
+    static bool SendAll(int fd, const void* data, size_t len) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        size_t sent = 0;
+        while (sent < len) {
+            ssize_t n = ::send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+            if (n <= 0) return false;
+            sent += static_cast<size_t>(n);
+        }
+        return true;
+    }
+
+    void SendEncodedEyeLocked(uint32_t eye, uint32_t frame_index, uint32_t codec,
+                              uint32_t width, uint32_t height, bool is_idr,
+                              const float rot[4], const float pos[3], const float gaze[2],
+                              int64_t pose_ts_ns, int64_t cap_ts_ns,
+                              int64_t enc_start_ms, int64_t enc_finish_ms,
+                              const std::vector<uint8_t>& payload) {
+        if (payload.empty() || !EnsureEncodedSockLocked()) return;
+        EncodedEyePacketHeader hdr{};
+        hdr.magic = kEncodedMagic;
+        hdr.eye = eye;
+        hdr.frame_index = frame_index;
+        hdr.codec = codec;
+        hdr.width = width;
+        hdr.height = height;
+        hdr.payload_len = static_cast<uint32_t>(payload.size());
+        hdr.flags = is_idr ? 1u : 0u;
+        for (int i = 0; i < 4; ++i) hdr.orientation[i] = rot[i];
+        for (int i = 0; i < 3; ++i) hdr.position[i] = pos[i];
+        hdr.gaze[0] = gaze[0];
+        hdr.gaze[1] = gaze[1];
+        hdr.pad = 0;
+        hdr.pose_ts_ns = pose_ts_ns;
+        hdr.capture_ts_ns = cap_ts_ns;
+        hdr.encode_start_ms = enc_start_ms;
+        hdr.encode_finish_ms = enc_finish_ms;
+        if (!SendAll(enc_sock_fd_, &hdr, sizeof(hdr)) ||
+            !SendAll(enc_sock_fd_, payload.data(), payload.size())) {
+            CloseEncodedSockLocked();
+        }
     }
 
     template <typename T>
@@ -1278,12 +2665,48 @@ private:
         LoadDev(pfn_reset_fences_, "vkResetFences");
         LoadDev(pfn_wait_fences_, "vkWaitForFences");
         LoadDev(pfn_queue_submit_, "vkQueueSubmit");
+        LoadDev(pfn_create_img_view_, "vkCreateImageView");
+        LoadDev(pfn_destroy_img_view_, "vkDestroyImageView");
+        LoadDev(pfn_create_sampler_, "vkCreateSampler");
+        LoadDev(pfn_destroy_sampler_, "vkDestroySampler");
+        LoadDev(pfn_create_shader_, "vkCreateShaderModule");
+        LoadDev(pfn_destroy_shader_, "vkDestroyShaderModule");
+        LoadDev(pfn_create_rp_, "vkCreateRenderPass");
+        LoadDev(pfn_destroy_rp_, "vkDestroyRenderPass");
+        LoadDev(pfn_create_fb_, "vkCreateFramebuffer");
+        LoadDev(pfn_destroy_fb_, "vkDestroyFramebuffer");
+        LoadDev(pfn_create_dsl_, "vkCreateDescriptorSetLayout");
+        LoadDev(pfn_destroy_dsl_, "vkDestroyDescriptorSetLayout");
+        LoadDev(pfn_create_desc_pool_, "vkCreateDescriptorPool");
+        LoadDev(pfn_destroy_desc_pool_, "vkDestroyDescriptorPool");
+        LoadDev(pfn_alloc_desc_, "vkAllocateDescriptorSets");
+        LoadDev(pfn_update_desc_, "vkUpdateDescriptorSets");
+        LoadDev(pfn_create_pipe_layout_, "vkCreatePipelineLayout");
+        LoadDev(pfn_destroy_pipe_layout_, "vkDestroyPipelineLayout");
+        LoadDev(pfn_create_gfx_pipes_, "vkCreateGraphicsPipelines");
+        LoadDev(pfn_destroy_pipe_, "vkDestroyPipeline");
+        LoadDev(pfn_cmd_begin_rp_, "vkCmdBeginRenderPass");
+        LoadDev(pfn_cmd_end_rp_, "vkCmdEndRenderPass");
+        LoadDev(pfn_cmd_bind_pipe_, "vkCmdBindPipeline");
+        LoadDev(pfn_cmd_bind_desc_, "vkCmdBindDescriptorSets");
+        LoadDev(pfn_cmd_push_const_, "vkCmdPushConstants");
+        LoadDev(pfn_cmd_set_vp_, "vkCmdSetViewport");
+        LoadDev(pfn_cmd_set_sc_, "vkCmdSetScissor");
+        LoadDev(pfn_cmd_draw_, "vkCmdDraw");
+        LoadDev(pfn_get_mem_fd_, "vkGetMemoryFdKHR");
     }
 
-    std::mutex mu_;
+    // Lock ordering: enc_mu_ -> present_mu_ -> dp_meta_mu_ (job_mu_ and vsync_mu_ are leaf locks).
+    // enc_mu_ serializes Vulkan AADT + NVENC + swapchain teardown;
+    // present_mu_ protects submitted_layers_, swap_sets_, and textures_ (< 20 us holds).
+    std::mutex enc_mu_;
+    std::mutex present_mu_;
     bool ready_ = false;
     bool has_graphics_queue_ = false;
     bool fence_in_flight_ = false;
+    bool logged_first_present_ = false;
+    uint32_t timing_log_count_ = 0;
+    uint32_t submit_pose_log_count_ = 0;
     void* vk_lib_ = nullptr;
     PFN_vkGetInstanceProcAddr pfn_get_inst_ = nullptr;
 
@@ -1299,11 +2722,59 @@ private:
 
     bool has_luid_ = false;
     uint64_t adapter_luid_ = 0;
+    bool has_uuid_ = false;
+    uint8_t vk_uuid_[16]{};
 
     VkImage resolve_img_ = VK_NULL_HANDLE;
     VkDeviceMemory resolve_mem_ = VK_NULL_HANDLE;
+    VkImageView resolve_view_ = VK_NULL_HANDLE;
+    VkFramebuffer resolve_fb_ = VK_NULL_HANDLE;
     uint32_t resolve_w_ = 0;
     uint32_t resolve_h_ = 0;
+
+    bool aadt_ready_ = false;
+    bool aadt_failed_ = false;
+    VkSampler aadt_sampler_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout aadt_dsl_ = VK_NULL_HANDLE;
+    VkDescriptorPool aadt_desc_pool_ = VK_NULL_HANDLE;
+    VkDescriptorSet aadt_dsets_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkRenderPass aadt_rp_ = VK_NULL_HANDLE;
+    VkPipelineLayout aadt_pipe_layout_ = VK_NULL_HANDLE;
+    VkPipeline aadt_pipe_ = VK_NULL_HANDLE;
+    std::unordered_map<VkImage, VkImageView> stream_eye_views_;
+
+    bool nvenc_disabled_ = false;
+    VkBuffer nvenc_export_buf_ = VK_NULL_HANDLE;
+    VkDeviceMemory nvenc_export_mem_ = VK_NULL_HANDLE;
+    pico_nvenc::DirectStereoNvenc nvenc_;
+    std::vector<uint8_t> nal_buf_l_;
+    std::vector<uint8_t> nal_buf_r_;
+    int enc_sock_fd_ = -1;
+    bool enc_sock_reconnected_ = false;
+    std::chrono::steady_clock::time_point last_enc_sock_try_{};
+    uint32_t enc_frame_index_ = 0;
+    uint32_t last_idr_seq_ = 0;
+    bool logged_sync_fd_mode_ = false;
+    uint64_t swap_generation_ = 0;
+
+    // ALVR Linux Direct-Mode VSync grid & async EncodeWorker state
+    std::atomic<int64_t> vsync_interval_ns_{11'111'111LL};
+    std::atomic<bool> vsync_stop_{false};
+    std::thread vsync_thread_;
+    std::mutex vsync_mu_;
+    std::chrono::steady_clock::time_point vsync_next_{};
+    std::chrono::steady_clock::time_point vsync_last_tick_{};
+    bool vsync_has_last_tick_ = false;
+    uint64_t vsync_skipped_ = 0;
+
+    std::thread encode_thread_;
+    std::mutex job_mu_;
+    std::condition_variable job_cv_;
+    EncodeJob pending_job_{};
+    bool job_pending_ = false;
+    bool worker_stop_ = false;
+    uint32_t gpu_wait_consec_timeouts_ = 0;
+    bool gpu_wait_poll_disarmed_ = false;
 
     VkBuffer staging_buf_ = VK_NULL_HANDLE;
     VkDeviceMemory staging_mem_ = VK_NULL_HANDLE;
@@ -1319,6 +2790,17 @@ private:
     uint32_t dp_mode_ = 0;
     uint32_t dp_rotation_ = 0;
     uint32_t dp_frame_index_ = 0;
+    uint32_t enc_codec_ = 0;
+    uint32_t enc_bitrate_kbps_ = 75000;
+    uint32_t enc_fps_ = 90;
+    uint32_t enc_force_idr_seq_ = 0;
+    float cur_pose_rot_[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    float cur_pose_pos_[3] = {0.0f, 1.6f, 0.0f};
+    int64_t cur_pose_ts_ns_ = 0;
+    int64_t last_ring_ts_ns_ = 0;
+    static constexpr uint32_t kPoseRingSize = 360;
+    PoseHistoryEntry pose_ring_[kPoseRingSize]{};
+    uint32_t pose_ring_head_ = 0;
     pico_dp::DpEyeMetadata dp_meta_left_{};
     pico_dp::DpEyeMetadata dp_meta_right_{};
     pico_dp::LinuxDpDirectOutput dp_out_;
@@ -1365,6 +2847,35 @@ private:
     PFN_vkResetFences pfn_reset_fences_ = nullptr;
     PFN_vkWaitForFences pfn_wait_fences_ = nullptr;
     PFN_vkQueueSubmit pfn_queue_submit_ = nullptr;
+    PFN_vkCreateImageView pfn_create_img_view_ = nullptr;
+    PFN_vkDestroyImageView pfn_destroy_img_view_ = nullptr;
+    PFN_vkCreateSampler pfn_create_sampler_ = nullptr;
+    PFN_vkDestroySampler pfn_destroy_sampler_ = nullptr;
+    PFN_vkCreateShaderModule pfn_create_shader_ = nullptr;
+    PFN_vkDestroyShaderModule pfn_destroy_shader_ = nullptr;
+    PFN_vkCreateRenderPass pfn_create_rp_ = nullptr;
+    PFN_vkDestroyRenderPass pfn_destroy_rp_ = nullptr;
+    PFN_vkCreateFramebuffer pfn_create_fb_ = nullptr;
+    PFN_vkDestroyFramebuffer pfn_destroy_fb_ = nullptr;
+    PFN_vkCreateDescriptorSetLayout pfn_create_dsl_ = nullptr;
+    PFN_vkDestroyDescriptorSetLayout pfn_destroy_dsl_ = nullptr;
+    PFN_vkCreateDescriptorPool pfn_create_desc_pool_ = nullptr;
+    PFN_vkDestroyDescriptorPool pfn_destroy_desc_pool_ = nullptr;
+    PFN_vkAllocateDescriptorSets pfn_alloc_desc_ = nullptr;
+    PFN_vkUpdateDescriptorSets pfn_update_desc_ = nullptr;
+    PFN_vkCreatePipelineLayout pfn_create_pipe_layout_ = nullptr;
+    PFN_vkDestroyPipelineLayout pfn_destroy_pipe_layout_ = nullptr;
+    PFN_vkCreateGraphicsPipelines pfn_create_gfx_pipes_ = nullptr;
+    PFN_vkDestroyPipeline pfn_destroy_pipe_ = nullptr;
+    PFN_vkCmdBeginRenderPass pfn_cmd_begin_rp_ = nullptr;
+    PFN_vkCmdEndRenderPass pfn_cmd_end_rp_ = nullptr;
+    PFN_vkCmdBindPipeline pfn_cmd_bind_pipe_ = nullptr;
+    PFN_vkCmdBindDescriptorSets pfn_cmd_bind_desc_ = nullptr;
+    PFN_vkCmdPushConstants pfn_cmd_push_const_ = nullptr;
+    PFN_vkCmdSetViewport pfn_cmd_set_vp_ = nullptr;
+    PFN_vkCmdSetScissor pfn_cmd_set_sc_ = nullptr;
+    PFN_vkCmdDraw pfn_cmd_draw_ = nullptr;
+    PFN_vkGetMemoryFdKHR pfn_get_mem_fd_ = nullptr;
 };
 
 class PicoHmdDevice : public vr::ITrackedDeviceServerDriver,
@@ -1375,6 +2886,7 @@ public:
         : eye_w_(eye_w), eye_h_(eye_h), fps_(fps) {
         pose_ = MakePose(false, nullptr, nullptr, nullptr, nullptr);
         direct_vk_.SetTargetEyeSize(eye_w, eye_h);
+        direct_vk_.SetRefreshRate(fps);
         pico_dp::DpEyeMetadata init_meta{};
         direct_vk_.SetDpState(dp_mode, dp_rotation, init_meta, init_meta);
     }
@@ -1383,8 +2895,23 @@ public:
         object_id_ = unObjectId;
         prop_container_ = vr::VRProperties()->TrackedDeviceToPropertyContainer(unObjectId);
 
-        // Try initializing SteamVR's modern Linux Direct Mode API (`IVRIPCResourceManagerClient`)
-        direct_mode_enabled_ = (vr::VRIPCResourceManager() != nullptr) && direct_vk_.Init();
+        // Initialize our Vulkan Direct Mode importer here, but do NOT call vr::VRIPCResourceManager()
+        // inside Activate()! On SteamVR 2.19+, GetGenericInterface(IVRIPCResourceManagerClient)
+        // immediately tries to connect to VR_CompositorPipe_<pid>, which does not exist until after
+        // Activate() finishes and vrcompositor launches — causing a 5s timeout, nullptr return,
+        // direct_mode_enabled_=false, and VRInitError_Compositor_CannotDRMLeaseDisplay.
+        // VRIPCResourceManager() is acquired lazily inside CreateSwapTextureSet() once vrcompositor is up.
+        direct_mode_enabled_ = direct_vk_.Init();
+        if (auto* log = vr::VRDriverLog()) {
+            uint64_t dbg_luid = 0;
+            bool has_dbg_luid = direct_vk_.HasAdapterLuid(&dbg_luid);
+            char msg[256];
+            std::snprintf(msg, sizeof(msg),
+                          "[pico_linux] Activate: direct_mode_enabled=%d has_luid=%d luid=0x%llx\n",
+                          direct_mode_enabled_ ? 1 : 0, has_dbg_luid ? 1 : 0,
+                          static_cast<unsigned long long>(dbg_luid));
+            log->Log(msg);
+        }
 
         vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_ModelNumber_String, "PICO Space Pro (Linux)");
         vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_ManufacturerName_String, "PICO");
@@ -1392,13 +2919,24 @@ public:
         vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_UserIpdMeters_Float, last_ipd_);
         vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_UserHeadToEyeDepthMeters_Float, 0.0f);
         vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_DisplayFrequency_Float, fps_);
-        vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_SecondsFromVsyncToPhotons_Float, 0.011f);
+        // ALVR Linux Direct-Mode properties:
+        // - DriverDirectModeSendsVsyncEvents_Bool=true: SteamVR uses our VsyncAnnouncer grid
+        //   instead of an unsynchronized internal fake vsync timer.
+        // - SecondsFromVsyncToPhotons_Float = 1/fps: one frame period (streamed display).
+        // - Hmd_AllowsClientToControlTextureIndex / SupportsAppThrottling / SupportsXrTextureSets:
+        //   matches SteamVR Linux direct-mode compositor expectations.
+        vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_SecondsFromVsyncToPhotons_Float,
+                                             (fps_ > 0.0f) ? (1.0f / fps_) : (1.0f / 90.0f));
         vr::VRProperties()->SetUint64Property(prop_container_, vr::Prop_CurrentUniverseId_Uint64, 2);
         vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_IsOnDesktop_Bool, false);
         vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_DisplayDebugMode_Bool, false);
         vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_HasDriverDirectModeComponent_Bool,
                                             direct_mode_enabled_);
-        vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_DriverDirectModeSendsVsyncEvents_Bool, false);
+        vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_DriverDirectModeSendsVsyncEvents_Bool,
+                                            direct_mode_enabled_);
+        vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_Hmd_AllowsClientToControlTextureIndex, true);
+        vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_Hmd_SupportsAppThrottling_Bool, true);
+        vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_SupportsXrTextureSets_Bool, true);
 
         uint64_t luid = 0;
         if (direct_mode_enabled_ && direct_vk_.HasAdapterLuid(&luid)) {
@@ -1437,12 +2975,21 @@ public:
 
     void UpdateFromBridge(const BridgeTrackingPacket& pkt) {
         if (object_id_ == vr::k_unTrackedDeviceIndexInvalid) return;
-        vr::DriverPose_t p = MakePose(pkt.hmd_active != 0, pkt.hmd_pos, pkt.hmd_rot,
-                                      pkt.hmd_lin_vel, pkt.hmd_ang_vel);
+        // Pass null lin/ang velocity for HMD so SteamVR renders at the exact pose we stamp
+        // into the encoded frame's LayerInfo header (eliminates ATW double-extrapolation jitter).
+        vr::DriverPose_t p = MakePose(pkt.hmd_active != 0, pkt.hmd_pos, pkt.hmd_rot, nullptr, nullptr);
         bool ipd_changed = false;
         float new_ipd = last_ipd_;
         bool fps_changed = false;
         float new_fps = fps_;
+        bool fov_changed = false;
+        float new_left_fov[4]{};
+        float new_right_fov[4]{};
+        auto valid_fov = [](const float f[4]) {
+            return std::isfinite(f[0]) && std::isfinite(f[1]) && std::isfinite(f[2]) &&
+                   std::isfinite(f[3]) && f[0] < -0.1f && f[1] > 0.1f && f[2] > 0.1f &&
+                   f[3] < -0.1f;
+        };
         {
             std::lock_guard<std::mutex> lk(mu_);
             pose_ = p;
@@ -1463,9 +3010,17 @@ public:
                 eye_h_ = pkt.eye_height & ~1u;
                 direct_vk_.SetTargetEyeSize(eye_w_, eye_h_);
             }
-            for (int i = 0; i < 4; ++i) {
-                left_fov_[i] = pkt.left_fov[i];
-                right_fov_[i] = pkt.right_fov[i];
+            if (valid_fov(pkt.left_fov) && valid_fov(pkt.right_fov)) {
+                for (int i = 0; i < 4; ++i) {
+                    if (std::fabs(pkt.left_fov[i] - left_fov_[i]) > 1e-4f ||
+                        std::fabs(pkt.right_fov[i] - right_fov_[i]) > 1e-4f) {
+                        fov_changed = true;
+                    }
+                    left_fov_[i] = pkt.left_fov[i];
+                    right_fov_[i] = pkt.right_fov[i];
+                    new_left_fov[i] = left_fov_[i];
+                    new_right_fov[i] = right_fov_[i];
+                }
             }
         }
         {
@@ -1486,14 +3041,52 @@ public:
             mr.gaze[0] = pkt.right_gaze[0];
             mr.gaze[1] = pkt.right_gaze[1];
             direct_vk_.SetDpState(pkt.dp_mode, pkt.dp_rotation, ml, mr);
+            direct_vk_.SetStreamState(
+                pkt.enc_codec,
+                pkt.enc_bitrate_kbps,
+                static_cast<uint32_t>(std::lround(new_fps)),
+                pkt.enc_force_idr_seq,
+                pkt.hmd_rot,
+                pkt.hmd_pos,
+                pkt.timestamp_ns);
         }
         if (ipd_changed) {
             vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_UserIpdMeters_Float, new_ipd);
         }
-        if (fps_changed) {
+        const bool now_streaming = (pkt.enc_codec != 0 || pkt.dp_mode != 0);
+        const bool streaming_started = now_streaming && !streaming_active_;
+        streaming_active_ = now_streaming;
+        if (fps_changed || streaming_started) {
+            direct_vk_.SetRefreshRate(new_fps);
             vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_DisplayFrequency_Float, new_fps);
+            vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_SecondsFromVsyncToPhotons_Float,
+                                                 (new_fps > 0.0f) ? (1.0f / new_fps) : (1.0f / 90.0f));
         }
-        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(object_id_, p, sizeof(vr::DriverPose_t));
+        if (fov_changed) {
+            // Notify SteamVR/vrcompositor to immediately re-query GetProjectionRaw()!
+            // Without VREvent_LensDistortionChanged, asymmetric HMD FOV updates are ignored
+            // and symmetric vs asymmetric optical centers diverge by ~20 deg (inverted stereo).
+            vr::VREvent_Data_t ev{};
+            vr::VRServerDriverHost()->VendorSpecificEvent(
+                object_id_, vr::VREvent_LensDistortionChanged, ev, 0.0);
+            if (auto* log = vr::VRDriverLog()) {
+                char msg[256];
+                std::snprintf(
+                    msg, sizeof(msg),
+                    "[pico_linux] FOV updated -> VREvent_LensDistortionChanged L=[%.4f,%.4f,%.4f,%.4f] R=[%.4f,%.4f,%.4f,%.4f]\n",
+                    new_left_fov[0], new_left_fov[1], new_left_fov[2], new_left_fov[3],
+                    new_right_fov[0], new_right_fov[1], new_right_fov[2], new_right_fov[3]);
+                log->Log(msg);
+            }
+        }
+        // Only push TrackedDevicePoseUpdated when a genuinely new HMD pose timestamp arrives;
+        // asynchronous hand/controller/keepalive bridge packets carry the previous HMD pose and
+        // re-submitting a duplicate pose at a later wall-clock time causes stop-go HMD micro-jitter!
+        if (!has_hmd_pose_ || pkt.timestamp_ns != last_hmd_ts_ns_ || pkt.timestamp_ns == 0) {
+            has_hmd_pose_ = true;
+            last_hmd_ts_ns_ = pkt.timestamp_ns;
+            vr::VRServerDriverHost()->TrackedDevicePoseUpdated(object_id_, p, sizeof(vr::DriverPose_t));
+        }
     }
 
     // IVRDisplayComponent
@@ -1572,11 +3165,55 @@ public:
         direct_vk_.SubmitLayer(perEye);
     }
 
-    void Present(vr::SharedTextureHandle_t /*syncTexture*/) override {
+    void Present(vr::SharedTextureHandle_t syncTexture) override {
+        if (present_log_count_ < 5 || (syncTexture != 0 && !logged_nonzero_sync_)) {
+            if (syncTexture != 0) logged_nonzero_sync_ = true;
+            ++present_log_count_;
+            if (auto* log = vr::VRDriverLog()) {
+                char msg[128];
+                std::snprintf(msg, sizeof(msg),
+                              "[pico_linux] Present #%u: syncTexture=0x%llx\n",
+                              present_log_count_,
+                              static_cast<unsigned long long>(syncTexture));
+                log->Log(msg);
+            }
+        }
         direct_vk_.Present();
     }
 
-    void PostPresent(const Throttling_t* /*pThrottling*/) override {}
+    void PostPresent(const Throttling_t* pThrottling) override {
+        uint32_t throttle_frames = 0;
+        if (pThrottling != nullptr) {
+            throttle_frames = pThrottling->nFramesToThrottle;
+            if (pThrottling->nFramesToThrottle != last_throttle_frames_ ||
+                pThrottling->nAdditionalFramesToPredict != last_predict_frames_) {
+                last_throttle_frames_ = pThrottling->nFramesToThrottle;
+                last_predict_frames_ = pThrottling->nAdditionalFramesToPredict;
+                if (auto* log = vr::VRDriverLog()) {
+                    char msg[160];
+                    std::snprintf(
+                        msg, sizeof(msg),
+                        "[pico_linux] Throttling: framesToThrottle=%u additionalFramesToPredict=%u\n",
+                        last_throttle_frames_, last_predict_frames_);
+                    log->Log(msg);
+                }
+            }
+        }
+        direct_vk_.PostPresent(throttle_frames);
+    }
+
+    void GetFrameTiming(vr::DriverDirectMode_FrameTiming* pFrameTiming) override {
+        if (!pFrameTiming || pFrameTiming->m_nSize < sizeof(vr::DriverDirectMode_FrameTiming)) {
+            return;
+        }
+        // ALVR Linux pattern: consume skipped ticks without reporting dropped frames (which
+        // would push vrcompositor into a half-rate interleaved reprojection spiral).
+        (void)direct_vk_.TakeSkippedVsyncs();
+        pFrameTiming->m_nNumFramePresents = 1;
+        pFrameTiming->m_nNumMisPresented = 0;
+        pFrameTiming->m_nNumDroppedFrames = 0;
+        pFrameTiming->m_nReprojectionFlags = 0;
+    }
 
 private:
     uint32_t object_id_ = vr::k_unTrackedDeviceIndexInvalid;
@@ -1585,11 +3222,20 @@ private:
     uint32_t eye_h_;
     float fps_;
     float last_ipd_ = 0.064f;
-    float left_fov_[4] = {-0.89f, 0.89f, 0.89f, -0.89f};
-    float right_fov_[4] = {-0.89f, 0.89f, 0.89f, -0.89f};
+    // Default to PICO Space Pro (swan) asymmetric optical FOV so even frame 1 has
+    // exact stereo convergence; updated dynamically via VREvent_LensDistortionChanged.
+    float left_fov_[4] = {-0.9162734f, 0.7417405f, 0.7523713f, -0.7523713f};
+    float right_fov_[4] = {-0.7417405f, 0.9162734f, 0.7523713f, -0.7523713f};
     std::mutex mu_;
     vr::DriverPose_t pose_{};
     bool direct_mode_enabled_ = false;
+    bool has_hmd_pose_ = false;
+    bool streaming_active_ = false;
+    int64_t last_hmd_ts_ns_ = 0;
+    uint32_t present_log_count_ = 0;
+    bool logged_nonzero_sync_ = false;
+    uint32_t last_throttle_frames_ = 0;
+    uint32_t last_predict_frames_ = 0;
     LinuxDirectModeVulkan direct_vk_;
 };
 
@@ -1634,6 +3280,121 @@ inline Quat QuatFromXyzw(const float r[4]) {
     if (!r) return {1.0f, 0.0f, 0.0f, 0.0f};
     return QNorm({r[3], r[0], r[1], r[2]});
 }
+
+inline Quat QSlerp(Quat a, Quat b, float t) {
+    float dot = a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z;
+    if (dot < 0.0f) {
+        b = {-b.w, -b.x, -b.y, -b.z};
+        dot = -dot;
+    }
+    if (dot > 0.9995f) {
+        return QNorm({
+            a.w + t * (b.w - a.w),
+            a.x + t * (b.x - a.x),
+            a.y + t * (b.y - a.y),
+            a.z + t * (b.z - a.z),
+        });
+    }
+    float theta = std::acos(std::clamp(dot, -1.0f, 1.0f));
+    float sin_t = std::sin(theta);
+    float w0 = std::sin((1.0f - t) * theta) / sin_t;
+    float w1 = std::sin(t * theta) / sin_t;
+    return QNorm({
+        w0 * a.w + w1 * b.w,
+        w0 * a.x + w1 * b.x,
+        w0 * a.y + w1 * b.y,
+        w0 * a.z + w1 * b.z,
+    });
+}
+
+inline vr::HmdMatrix34_t PoseToHmdMatrix34(const Vec3& p, const Quat& q_in) {
+    Quat q = QNorm(q_in);
+    float xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z;
+    float xy = q.x * q.y, xz = q.x * q.z, yz = q.y * q.z;
+    float wx = q.w * q.x, wy = q.w * q.y, wz = q.w * q.z;
+    vr::HmdMatrix34_t m{};
+    m.m[0][0] = 1.0f - 2.0f * (yy + zz);
+    m.m[0][1] = 2.0f * (xy - wz);
+    m.m[0][2] = 2.0f * (xz + wy);
+    m.m[0][3] = p.x;
+    m.m[1][0] = 2.0f * (xy + wz);
+    m.m[1][1] = 1.0f - 2.0f * (xx + zz);
+    m.m[1][2] = 2.0f * (yz - wx);
+    m.m[1][3] = p.y;
+    m.m[2][0] = 2.0f * (xz - wy);
+    m.m[2][1] = 2.0f * (yz + wx);
+    m.m[2][2] = 1.0f - 2.0f * (xx + yy);
+    m.m[2][3] = p.z;
+    return m;
+}
+
+// Adaptive One-Euro pose smoother for camera-based optical hand tracking (no IMU):
+// suppresses high-frequency sub-centimeter tremor when steady while preserving crisp response.
+struct OneEuroPoseFilter {
+    bool init = false;
+    Vec3 pos{0.0f, 0.0f, 0.0f};
+    Quat rot{1.0f, 0.0f, 0.0f, 0.0f};
+    float dpos_mag = 0.0f;
+    float drot_rad = 0.0f;
+
+    static float Alpha(float dt, float cutoff_hz) {
+        constexpr float kTwoPi = 6.28318530718f;
+        float tau = 1.0f / (kTwoPi * std::max(cutoff_hz, 0.05f));
+        return 1.0f / (1.0f + tau / std::max(dt, 1e-4f));
+    }
+
+    void Reset() {
+        init = false;
+        dpos_mag = 0.0f;
+        drot_rad = 0.0f;
+    }
+
+    void Update(const Vec3& raw_pos, const Quat& raw_rot_in, float dt,
+                float min_cutoff_hz, float beta_pos, float beta_rot,
+                float deadzone_m = 0.0f, float deadzone_rad = 0.0f, float damp_scale = 1.0f) {
+        Quat raw_rot = QNorm(raw_rot_in);
+        if (!init) {
+            pos = raw_pos;
+            rot = raw_rot;
+            dpos_mag = 0.0f;
+            drot_rad = 0.0f;
+            init = true;
+            return;
+        }
+        float safe_dt = std::clamp(dt, 0.002f, 0.05f);
+        float dx = raw_pos.x - pos.x;
+        float dy = raw_pos.y - pos.y;
+        float dz = raw_pos.z - pos.z;
+        float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        float vel_pos = dist / safe_dt;
+        float a_d = Alpha(safe_dt, 1.0f);
+        dpos_mag += a_d * (vel_pos - dpos_mag);
+        float fc_pos = min_cutoff_hz + beta_pos * dpos_mag;
+        float a_pos = Alpha(safe_dt, fc_pos) * damp_scale;
+        if (deadzone_m > 0.0f && dist < deadzone_m) {
+            float s = dist / deadzone_m;
+            a_pos *= (s * s);
+        }
+        a_pos = std::clamp(a_pos, 0.0f, 1.0f);
+        pos.x += a_pos * dx;
+        pos.y += a_pos * dy;
+        pos.z += a_pos * dz;
+
+        float dot = std::fabs(rot.w * raw_rot.w + rot.x * raw_rot.x +
+                              rot.y * raw_rot.y + rot.z * raw_rot.z);
+        float ang = 2.0f * std::acos(std::clamp(dot, 0.0f, 1.0f));
+        float vel_rot = ang / safe_dt;
+        drot_rad += a_d * (vel_rot - drot_rad);
+        float fc_rot = min_cutoff_hz + beta_rot * drot_rad;
+        float a_rot = Alpha(safe_dt, fc_rot) * damp_scale;
+        if (deadzone_rad > 0.0f && ang < deadzone_rad) {
+            float s = ang / deadzone_rad;
+            a_rot *= (s * s);
+        }
+        a_rot = std::clamp(a_rot, 0.0f, 1.0f);
+        rot = QSlerp(rot, raw_rot, a_rot);
+    }
+};
 
 // Convert OpenXR XR_EXT_hand_tracking 26 world-space joints into SteamVR's 31-bone parent-relative
 // skeleton (`vr::VRBoneTransform_t`), verified directly against Valve's `vr_glove_*_model_slim.glb`:
@@ -1706,6 +3467,11 @@ class PicoControllerDevice : public vr::ITrackedDeviceServerDriver {
 public:
     explicit PicoControllerDevice(bool is_left) : is_left_(is_left) {
         pose_ = MakePose(false, nullptr, nullptr, nullptr, nullptr);
+        // Physical controllers MUST start disconnected so SteamVR assigns /user/hand/left|right
+        // to PicoHandDevice (priority -1) when using bare-hand tracking without controllers!
+        pose_.deviceIsConnected = false;
+        pose_.poseIsValid = false;
+        pose_.result = vr::TrackingResult_Running_OutOfRange;
     }
 
     vr::EVRInitError Activate(uint32_t unObjectId) override {
@@ -1713,15 +3479,20 @@ public:
         prop_container_ = vr::VRProperties()->TrackedDeviceToPropertyContainer(unObjectId);
 
         vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_ModelNumber_String,
-                                              is_left_ ? "PICO Controller / Hand Left"
-                                                       : "PICO Controller / Hand Right");
+                                              is_left_ ? "PICO Controller Left"
+                                                       : "PICO Controller Right");
         vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_ManufacturerName_String, "PICO");
         vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_ControllerType_String, "pico_controller");
         vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_InputProfilePath_String,
-                                              "{pico_linux}/input/pico_controller_profile.json");
+                                              "{vrlink}/input/pico_controller_profile.json");
+        vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_RenderModelName_String,
+                                              is_left_ ? "{vrlink}pico_4_ultra_controller_left"
+                                                       : "{vrlink}pico_4_ultra_controller_right");
         vr::VRProperties()->SetInt32Property(prop_container_, vr::Prop_ControllerRoleHint_Int32,
                                              is_left_ ? vr::TrackedControllerRole_LeftHand
                                                       : vr::TrackedControllerRole_RightHand);
+        // Physical controllers take priority (0) over optical hand tracking (-1) when active.
+        vr::VRProperties()->SetInt32Property(prop_container_, vr::Prop_ControllerHandSelectionPriority_Int32, 0);
 
         auto* inp = vr::VRDriverInput();
         if (is_left_) {
@@ -1729,7 +3500,8 @@ public:
             inp->CreateBooleanComponent(prop_container_, "/input/x/touch", &ax_touch_);
             inp->CreateBooleanComponent(prop_container_, "/input/y/click", &by_click_);
             inp->CreateBooleanComponent(prop_container_, "/input/y/touch", &by_touch_);
-            inp->CreateBooleanComponent(prop_container_, "/input/application_menu/click", &menu_click_);
+            inp->CreateBooleanComponent(prop_container_, "/input/system/click", &menu_click_);
+            inp->CreateBooleanComponent(prop_container_, "/input/system/touch", &menu_touch_);
         } else {
             inp->CreateBooleanComponent(prop_container_, "/input/a/click", &ax_click_);
             inp->CreateBooleanComponent(prop_container_, "/input/a/touch", &ax_touch_);
@@ -1742,6 +3514,7 @@ public:
         inp->CreateScalarComponent(prop_container_, "/input/trigger/value", &trig_val_,
                                    vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided);
         inp->CreateBooleanComponent(prop_container_, "/input/grip/click", &grip_click_);
+        inp->CreateBooleanComponent(prop_container_, "/input/grip/touch", &grip_touch_);
         inp->CreateScalarComponent(prop_container_, "/input/grip/value", &grip_val_,
                                    vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided);
         inp->CreateBooleanComponent(prop_container_, "/input/joystick/click", &joy_click_);
@@ -1750,22 +3523,13 @@ public:
                                    vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedTwoSided);
         inp->CreateScalarComponent(prop_container_, "/input/joystick/y", &joy_y_,
                                    vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedTwoSided);
-        inp->CreateBooleanComponent(prop_container_, "/input/thumbrest/touch", &thumb_touch_);
         inp->CreateHapticComponent(prop_container_, "/output/haptic", &haptic_);
-        inp->CreateSkeletonComponent(
-            prop_container_,
-            is_left_ ? "/input/skeleton/left" : "/input/skeleton/right",
-            is_left_ ? "/skeleton/hand/left" : "/skeleton/hand/right",
-            "/pose/raw",
-            vr::VRSkeletalTracking_Full,
-            nullptr,
-            0,
-            &skeleton_);
+        // Immediately notify SteamVR that physical controllers start disconnected until active.
+        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(object_id_, pose_, sizeof(vr::DriverPose_t));
         return vr::VRInitError_None;
     }
 
     void Deactivate() override {
-        skeleton_ = vr::k_ulInvalidInputComponentHandle;
         object_id_ = vr::k_unTrackedDeviceIndexInvalid;
     }
     void EnterStandby() override {}
@@ -1783,41 +3547,12 @@ public:
 
     void UpdateFromBridge(bool ctrl_active, const float pos[3], const float rot[4],
                           const float lin[3], const float ang[3], uint32_t btns,
-                          float jx, float jy, float trig, float grip,
-                          const BridgeHandData& hand) {
+                          float jx, float jy, float trig, float grip) {
         if (object_id_ == vr::k_unTrackedDeviceIndexInvalid) return;
 
-        const bool hand_active = (hand.active != 0);
-        const float zero3[3] = {0.0f, 0.0f, 0.0f};
-        float dev_pos[3] = {0.0f, 1.2f, -0.3f};
-        float dev_rot[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-        bool pose_tracked = false;
-
-        if (ctrl_active) {
-            std::memcpy(dev_pos, pos, sizeof(dev_pos));
-            std::memcpy(dev_rot, rot, sizeof(dev_rot));
-            pose_tracked = true;
-        } else if (hand_active) {
-            // Controller-less Hand-as-Controller fallback (e.g. PICO Space Pro):
-            // Prefer aim_pose for accurate laser pointer aiming, fallback to wrist (1) or palm (0).
-            if (hand.aim_valid != 0) {
-                std::memcpy(dev_pos, hand.aim_pos, sizeof(dev_pos));
-                std::memcpy(dev_rot, hand.aim_rot, sizeof(dev_rot));
-                pose_tracked = true;
-            } else if ((hand.joint_valid_mask & (1u << 1)) != 0) {
-                std::memcpy(dev_pos, hand.joint_pos[1], sizeof(dev_pos));
-                std::memcpy(dev_rot, hand.joint_rot[1], sizeof(dev_rot));
-                pose_tracked = true;
-            } else if ((hand.joint_valid_mask & (1u << 0)) != 0) {
-                std::memcpy(dev_pos, hand.joint_pos[0], sizeof(dev_pos));
-                std::memcpy(dev_rot, hand.joint_rot[0], sizeof(dev_rot));
-                pose_tracked = true;
-            }
-        }
-
-        vr::DriverPose_t p = MakePose(pose_tracked, dev_pos, dev_rot,
-                                      ctrl_active ? lin : zero3, ctrl_active ? ang : zero3);
-        if (!pose_tracked) {
+        vr::DriverPose_t p = MakePose(ctrl_active, pos, rot, lin, ang);
+        if (!ctrl_active) {
+            p.deviceIsConnected = false;
             p.poseIsValid = false;
             p.result = vr::TrackingResult_Running_OutOfRange;
         }
@@ -1825,15 +3560,13 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             pose_ = p;
         }
-        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(object_id_, p, sizeof(vr::DriverPose_t));
+        if (ctrl_active || was_connected_) {
+            vr::VRServerDriverHost()->TrackedDevicePoseUpdated(object_id_, p, sizeof(vr::DriverPose_t));
+            was_connected_ = ctrl_active;
+        }
 
         auto* inp = vr::VRDriverInput();
         if (ctrl_active) {
-            hand_trig_latched_ = false;
-            hand_grip_latched_ = false;
-            hand_ax_latched_ = false;
-            hand_sys_latched_ = false;
-
             inp->UpdateBooleanComponent(ax_click_, (btns & kBtnAXClick) != 0, 0.0);
             inp->UpdateBooleanComponent(ax_touch_, (btns & kBtnAXTouch) != 0, 0.0);
             inp->UpdateBooleanComponent(by_click_, (btns & kBtnBYClick) != 0, 0.0);
@@ -1842,82 +3575,327 @@ public:
             inp->UpdateBooleanComponent(trig_touch_, (btns & kBtnTriggerTouch) != 0, 0.0);
             inp->UpdateScalarComponent(trig_val_, trig, 0.0);
             inp->UpdateBooleanComponent(grip_click_, (btns & kBtnGripClick) != 0, 0.0);
+            inp->UpdateBooleanComponent(grip_touch_, grip > 0.1f, 0.0);
             inp->UpdateScalarComponent(grip_val_, grip, 0.0);
             inp->UpdateBooleanComponent(joy_click_, (btns & kBtnRockerClick) != 0, 0.0);
             inp->UpdateBooleanComponent(joy_touch_, (btns & kBtnRockerTouch) != 0, 0.0);
             inp->UpdateScalarComponent(joy_x_, jx, 0.0);
             inp->UpdateScalarComponent(joy_y_, jy, 0.0);
-            inp->UpdateBooleanComponent(thumb_touch_, (btns & kBtnThumbrestTouch) != 0, 0.0);
             if (is_left_) {
                 inp->UpdateBooleanComponent(menu_click_, (btns & kBtnMenuClick) != 0, 0.0);
+                inp->UpdateBooleanComponent(menu_touch_, (btns & kBtnMenuClick) != 0, 0.0);
             } else {
                 inp->UpdateBooleanComponent(home_click_, (btns & kBtnHomeClick) != 0, 0.0);
             }
-        } else if (hand_active) {
-            auto latch = [](bool& state, float v, float hi, float lo) {
-                if (state) {
-                    if (v < lo) state = false;
-                } else {
-                    if (v >= hi) state = true;
-                }
-                return state;
-            };
-            float h_trig = std::clamp(std::max(hand.pinch_index, hand.click_strength), 0.0f, 1.0f);
-            float h_grip = std::clamp(std::max(hand.grasp_value, hand.pinch_middle), 0.0f, 1.0f);
-            bool trig_c = latch(hand_trig_latched_, h_trig, 0.75f, 0.55f);
-            bool grip_c = latch(hand_grip_latched_, h_grip, 0.75f, 0.55f);
-            bool ax_c = latch(hand_ax_latched_, hand.pinch_ring, 0.80f, 0.60f);
-            bool sys_c = latch(hand_sys_latched_, hand.pinch_little, 0.80f, 0.60f);
+        }
+    }
 
-            inp->UpdateBooleanComponent(ax_click_, ax_c, 0.0);
-            inp->UpdateBooleanComponent(ax_touch_, hand.pinch_ring > 0.25f, 0.0);
-            inp->UpdateBooleanComponent(by_click_, false, 0.0);
-            inp->UpdateBooleanComponent(by_touch_, false, 0.0);
-            inp->UpdateBooleanComponent(trig_click_, trig_c, 0.0);
-            inp->UpdateBooleanComponent(trig_touch_, h_trig > 0.15f, 0.0);
-            inp->UpdateScalarComponent(trig_val_, h_trig, 0.0);
-            inp->UpdateBooleanComponent(grip_click_, grip_c, 0.0);
-            inp->UpdateScalarComponent(grip_val_, h_grip, 0.0);
-            inp->UpdateBooleanComponent(joy_click_, false, 0.0);
-            inp->UpdateBooleanComponent(joy_touch_, false, 0.0);
-            inp->UpdateScalarComponent(joy_x_, 0.0f, 0.0);
-            inp->UpdateScalarComponent(joy_y_, 0.0f, 0.0);
-            inp->UpdateBooleanComponent(thumb_touch_, false, 0.0);
-            if (is_left_) {
-                inp->UpdateBooleanComponent(menu_click_, sys_c, 0.0);
-            } else {
-                inp->UpdateBooleanComponent(home_click_, sys_c, 0.0);
+private:
+    bool is_left_;
+    bool was_connected_ = false;
+    uint32_t object_id_ = vr::k_unTrackedDeviceIndexInvalid;
+    vr::PropertyContainerHandle_t prop_container_ = vr::k_ulInvalidPropertyContainer;
+    std::mutex mu_;
+    vr::DriverPose_t pose_{};
+
+    vr::VRInputComponentHandle_t ax_click_{}, ax_touch_{}, by_click_{}, by_touch_{};
+    vr::VRInputComponentHandle_t trig_click_{}, trig_touch_{}, trig_val_{};
+    vr::VRInputComponentHandle_t grip_click_{}, grip_touch_{}, grip_val_{};
+    vr::VRInputComponentHandle_t joy_click_{}, joy_touch_{}, joy_x_{}, joy_y_{};
+    vr::VRInputComponentHandle_t menu_click_{}, menu_touch_{}, home_click_{}, haptic_{};
+};
+
+// Native SteamVR 2.19 Hand Tracking Device (`svl_hand_interaction_augmented`):
+// Integrates directly with SteamVR Dashboard native hand tracking, laser pointer (`/pose/tip`),
+// pinch/grip/point/system gestures, and full 31-bone OpenVR skeletal input (zero controller
+// emulation and zero Xbox gamepad fallback!).
+class PicoHandDevice : public vr::ITrackedDeviceServerDriver {
+public:
+    explicit PicoHandDevice(bool is_left) : is_left_(is_left) {
+        pose_ = MakePose(false, nullptr, nullptr, nullptr, nullptr);
+        pose_.deviceIsConnected = false;
+        pose_.poseIsValid = false;
+        pose_.result = vr::TrackingResult_Running_OutOfRange;
+    }
+
+    vr::EVRInitError Activate(uint32_t unObjectId) override {
+        object_id_ = unObjectId;
+        prop_container_ = vr::VRProperties()->TrackedDeviceToPropertyContainer(unObjectId);
+
+        vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_ModelNumber_String,
+                                              is_left_ ? "PICO Hand Left" : "PICO Hand Right");
+        vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_ManufacturerName_String, "PICO");
+        vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_ControllerType_String,
+                                              "pico_hand");
+        vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_InputProfilePath_String,
+                                              "{pico_linux}/input/pico_hand_profile.json");
+        vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_RenderModelName_String,
+                                              "{vrlink}shuttlecock");
+        vr::VRProperties()->SetInt32Property(prop_container_, vr::Prop_ControllerRoleHint_Int32,
+                                             is_left_ ? vr::TrackedControllerRole_LeftHand
+                                                      : vr::TrackedControllerRole_RightHand);
+        vr::VRProperties()->SetInt32Property(prop_container_, vr::Prop_ControllerHandSelectionPriority_Int32, -1);
+        // Critical for optical camera-tracked hands: disables aggressive IMU velocity extrapolation!
+        vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_DeviceHasNoIMU_Bool, true);
+
+        const char* side_str = is_left_ ? "left" : "right";
+        auto set_icon = [&](vr::ETrackedDeviceProperty prop, const char* suffix) {
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "{vrlink}/icons/%s_handtracking_%s", side_str, suffix);
+            vr::VRProperties()->SetStringProperty(prop_container_, prop, buf);
+        };
+        set_icon(vr::Prop_NamedIconPathDeviceOff_String, "off.png");
+        set_icon(vr::Prop_NamedIconPathDeviceSearching_String, "searching.gif");
+        set_icon(vr::Prop_NamedIconPathDeviceSearchingAlert_String, "searching.gif");
+        set_icon(vr::Prop_NamedIconPathDeviceReady_String, "ready.png");
+        set_icon(vr::Prop_NamedIconPathDeviceReadyAlert_String, "ready_info.png");
+        set_icon(vr::Prop_NamedIconPathDeviceNotReady_String, "off.png");
+        set_icon(vr::Prop_NamedIconPathDeviceStandby_String, "off.png");
+        set_icon(vr::Prop_NamedIconPathDeviceAlertLow_String, "ready_info.png");
+
+        auto* inp = vr::VRDriverInput();
+        auto rc_val = inp->CreateScalarComponent(prop_container_, "/input/index_pinch/value", &index_pinch_,
+                                                 vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided);
+        auto rc_clk = inp->CreateBooleanComponent(prop_container_, "/input/index_pinch/click", &index_pinch_click_);
+        if (auto* log = vr::VRDriverLog()) {
+            char msg[160];
+            std::snprintf(msg, sizeof(msg),
+                          "[pico_linux] PicoHandDevice(%s) Activate: index_pinch val_rc=%d clk_rc=%d\n",
+                          is_left_ ? "L" : "R", static_cast<int>(rc_val), static_cast<int>(rc_clk));
+            log->Log(msg);
+        }
+        inp->CreateScalarComponent(prop_container_, "/input/middle_pinch/value", &middle_pinch_,
+                                   vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided);
+        inp->CreateBooleanComponent(prop_container_, "/input/middle_pinch/click", &middle_pinch_click_);
+        inp->CreateScalarComponent(prop_container_, "/input/ring_pinch/value", &ring_pinch_,
+                                   vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided);
+        inp->CreateBooleanComponent(prop_container_, "/input/ring_pinch/click", &ring_pinch_click_);
+        inp->CreateScalarComponent(prop_container_, "/input/pinky_pinch/value", &pinky_pinch_,
+                                   vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided);
+        inp->CreateBooleanComponent(prop_container_, "/input/pinky_pinch/click", &pinky_pinch_click_);
+        inp->CreateScalarComponent(prop_container_, "/input/grip/value", &grip_val_,
+                                   vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided);
+        inp->CreateBooleanComponent(prop_container_, "/input/grip/click", &grip_click_);
+        inp->CreateBooleanComponent(prop_container_, "/input/index_point/touch", &index_point_);
+        if (is_left_) {
+            inp->CreateBooleanComponent(prop_container_, "/input/system/click", &system_click_);
+        }
+        inp->CreatePoseComponent(prop_container_, "/pose/grip", &pose_grip_);
+        inp->CreatePoseComponent(prop_container_, "/pose/tip", &pose_tip_);
+        inp->CreateHapticComponent(prop_container_, "/output/haptic", &haptic_);
+        inp->CreateSkeletonComponent(
+            prop_container_,
+            is_left_ ? "/input/skeleton/left" : "/input/skeleton/right",
+            is_left_ ? "/skeleton/hand/left" : "/skeleton/hand/right",
+            "/pose/raw",
+            vr::VRSkeletalTracking_Full,
+            nullptr,
+            0,
+            &skeleton_);
+        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(object_id_, pose_, sizeof(vr::DriverPose_t));
+        return vr::VRInitError_None;
+    }
+
+    void Deactivate() override {
+        skeleton_ = vr::k_ulInvalidInputComponentHandle;
+        pose_grip_ = vr::k_ulInvalidInputComponentHandle;
+        pose_tip_ = vr::k_ulInvalidInputComponentHandle;
+        object_id_ = vr::k_unTrackedDeviceIndexInvalid;
+    }
+    void EnterStandby() override {}
+    void* GetComponent(const char*) override { return nullptr; }
+    void DebugRequest(const char*, char* buf, uint32_t sz) override {
+        if (sz > 0) buf[0] = 0;
+    }
+
+    vr::DriverPose_t GetPose() override {
+        std::lock_guard<std::mutex> lk(mu_);
+        return pose_;
+    }
+
+    void UpdateFromBridge(bool ctrl_active, const BridgeHandData& hand) {
+        if (object_id_ == vr::k_unTrackedDeviceIndexInvalid) return;
+
+        const bool want_active = (!ctrl_active) && (hand.active != 0) &&
+                                 ((hand.joint_valid_mask & ((1u << 1) | (1u << 0))) != 0);
+        if (!want_active) {
+            if (was_connected_) {
+                vr::DriverPose_t p = MakePose(false, nullptr, nullptr, nullptr, nullptr);
+                p.deviceIsConnected = false;
+                p.poseIsValid = false;
+                p.result = vr::TrackingResult_Running_OutOfRange;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    pose_ = p;
+                }
+                vr::VRServerDriverHost()->TrackedDevicePoseUpdated(object_id_, p, sizeof(vr::DriverPose_t));
+                ResetFilters();
+                was_connected_ = false;
             }
-        } else {
-            hand_trig_latched_ = false;
-            hand_grip_latched_ = false;
-            hand_ax_latched_ = false;
-            hand_sys_latched_ = false;
-            inp->UpdateBooleanComponent(ax_click_, false, 0.0);
-            inp->UpdateBooleanComponent(ax_touch_, false, 0.0);
-            inp->UpdateBooleanComponent(by_click_, false, 0.0);
-            inp->UpdateBooleanComponent(by_touch_, false, 0.0);
-            inp->UpdateBooleanComponent(trig_click_, false, 0.0);
-            inp->UpdateBooleanComponent(trig_touch_, false, 0.0);
-            inp->UpdateScalarComponent(trig_val_, 0.0f, 0.0);
-            inp->UpdateBooleanComponent(grip_click_, false, 0.0);
-            inp->UpdateScalarComponent(grip_val_, 0.0f, 0.0);
-            inp->UpdateBooleanComponent(joy_click_, false, 0.0);
-            inp->UpdateBooleanComponent(joy_touch_, false, 0.0);
-            inp->UpdateScalarComponent(joy_x_, 0.0f, 0.0);
-            inp->UpdateScalarComponent(joy_y_, 0.0f, 0.0);
-            inp->UpdateBooleanComponent(thumb_touch_, false, 0.0);
-            if (is_left_) {
-                inp->UpdateBooleanComponent(menu_click_, false, 0.0);
+            return;
+        }
+
+        // Only advance One-Euro smoothing when a fresh hand tracking sample arrives (not on
+        // duplicate packets pushed by 180 Hz HMD pose updates).
+        const bool new_sample = !was_connected_ || (std::memcmp(&hand, &last_raw_hand_, sizeof(hand)) != 0);
+        auto now = std::chrono::steady_clock::now();
+        float dt = 1.0f / 60.0f;
+        if (has_last_tp_) {
+            dt = std::chrono::duration<float>(now - last_tp_).count();
+        }
+        if (new_sample) {
+            last_raw_hand_ = hand;
+            last_tp_ = now;
+            has_last_tp_ = true;
+
+            // Anchor `/pose/raw` ALWAYS to the physical wrist (joint 1, fallback palm joint 0)
+            // with ultra-responsive smoothing (~10 ms) so hands feel instant and never lag!
+            const size_t root_j = ((hand.joint_valid_mask & (1u << 1)) != 0) ? 1u : 0u;
+            Vec3 raw_wrist_pos{
+                hand.joint_pos[root_j][0], hand.joint_pos[root_j][1], hand.joint_pos[root_j][2]};
+            Quat raw_wrist_rot = QuatFromXyzw(hand.joint_rot[root_j]);
+            wrist_filter_.Update(raw_wrist_pos, raw_wrist_rot, dt, 10.0f, 1.0f, 0.5f);
+
+            // Smooth palm (joint 0) for `/pose/grip`
+            if ((hand.joint_valid_mask & (1u << 0)) != 0) {
+                Vec3 raw_palm_pos{hand.joint_pos[0][0], hand.joint_pos[0][1], hand.joint_pos[0][2]};
+                Quat raw_palm_rot = QuatFromXyzw(hand.joint_rot[0]);
+                palm_filter_.Update(raw_palm_pos, raw_palm_rot, dt, 10.0f, 1.0f, 0.5f);
             } else {
-                inp->UpdateBooleanComponent(home_click_, false, 0.0);
+                palm_filter_.Update(wrist_filter_.pos, wrist_filter_.rot, dt, 10.0f, 1.0f, 0.5f);
+            }
+
+            // Smooth `/pose/tip` laser aim ray with fast 4 Hz One-Euro + subtle 0.35 deg deadzone
+            // (SteamVR's own `LockMousePosition` binding handles pinch-click cursor freeze with zero lag!)
+            bool tip_valid = false;
+            if (hand.aim_valid != 0) {
+                Vec3 ap{hand.aim_pos[0], hand.aim_pos[1], hand.aim_pos[2]};
+                float dx = ap.x - wrist_filter_.pos.x;
+                float dy = ap.y - wrist_filter_.pos.y;
+                float dz = ap.z - wrist_filter_.pos.z;
+                if (std::isfinite(dx) && std::isfinite(dy) && std::isfinite(dz) &&
+                    (dx * dx + dy * dy + dz * dz) < 0.36f) {
+                    tip_filter_.Update(ap, QuatFromXyzw(hand.aim_rot), dt,
+                                       4.0f, 1.2f, 0.5f, 0.0015f, 0.006f);
+                    tip_valid = true;
+                }
+            }
+            if (!tip_valid && !tip_filter_.init) {
+                // Default neutral forward ray from palm until first valid aim pose arrives
+                Vec3 def_tip = palm_filter_.pos;
+                tip_filter_.Update(def_tip, palm_filter_.rot, dt,
+                                   4.0f, 1.2f, 0.5f, 0.0015f, 0.006f);
+            }
+
+            // Smooth all 26 OpenXR joints lightly (14 Hz) for instant finger response
+            smoothed_hand_ = hand;
+            for (size_t j = 0; j < kHandJointCount; ++j) {
+                if ((hand.joint_valid_mask & (1u << j)) != 0) {
+                    Vec3 jp{hand.joint_pos[j][0], hand.joint_pos[j][1], hand.joint_pos[j][2]};
+                    Quat jr = QuatFromXyzw(hand.joint_rot[j]);
+                    joint_filters_[j].Update(jp, jr, dt, 14.0f, 1.5f, 0.8f);
+                    smoothed_hand_.joint_pos[j][0] = joint_filters_[j].pos.x;
+                    smoothed_hand_.joint_pos[j][1] = joint_filters_[j].pos.y;
+                    smoothed_hand_.joint_pos[j][2] = joint_filters_[j].pos.z;
+                    smoothed_hand_.joint_rot[j][0] = joint_filters_[j].rot.x;
+                    smoothed_hand_.joint_rot[j][1] = joint_filters_[j].rot.y;
+                    smoothed_hand_.joint_rot[j][2] = joint_filters_[j].rot.z;
+                    smoothed_hand_.joint_rot[j][3] = joint_filters_[j].rot.w;
+                }
             }
         }
 
-        // Stream full 31-bone OpenVR Skeletal Input whenever hand joints are active!
-        if (hand_active && pose_tracked && skeleton_ != vr::k_ulInvalidInputComponentHandle) {
+        if (!wrist_filter_.init) return;
+        if (!new_sample && was_connected_) return;
+
+        float dev_pos[3] = {wrist_filter_.pos.x, wrist_filter_.pos.y, wrist_filter_.pos.z};
+        float dev_rot[4] = {
+            wrist_filter_.rot.x, wrist_filter_.rot.y, wrist_filter_.rot.z, wrist_filter_.rot.w};
+        vr::DriverPose_t p = MakePose(true, dev_pos, dev_rot, nullptr, nullptr);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            pose_ = p;
+        }
+        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(object_id_, p, sizeof(vr::DriverPose_t));
+        was_connected_ = true;
+
+        auto* inp = vr::VRDriverInput();
+        Quat inv_w = QConj(wrist_filter_.rot);
+
+        // Update `/pose/grip` (palm in wrist-local frame)
+        if (pose_grip_ != vr::k_ulInvalidInputComponentHandle && palm_filter_.init) {
+            Vec3 dp{palm_filter_.pos.x - wrist_filter_.pos.x,
+                    palm_filter_.pos.y - wrist_filter_.pos.y,
+                    palm_filter_.pos.z - wrist_filter_.pos.z};
+            Vec3 lp = QRot(inv_w, dp);
+            Quat lr = QNorm(QMul(inv_w, palm_filter_.rot));
+            vr::HmdMatrix34_t mg = PoseToHmdMatrix34(lp, lr);
+            inp->UpdatePoseComponent(pose_grip_, &mg, 0.0);
+        }
+
+        // Update `/pose/tip` (smoothed aim ray in wrist-local frame -> SteamVR Dashboard laser)
+        if (pose_tip_ != vr::k_ulInvalidInputComponentHandle && tip_filter_.init) {
+            Vec3 dp{tip_filter_.pos.x - wrist_filter_.pos.x,
+                    tip_filter_.pos.y - wrist_filter_.pos.y,
+                    tip_filter_.pos.z - wrist_filter_.pos.z};
+            Vec3 lp = QRot(inv_w, dp);
+            Quat lr = QNorm(QMul(inv_w, tip_filter_.rot));
+            vr::HmdMatrix34_t mt = PoseToHmdMatrix34(lp, lr);
+            inp->UpdatePoseComponent(pose_tip_, &mt, 0.0);
+        }
+
+        // Update native `svl_hand_interaction_augmented` pinch / grip / point / system inputs
+        float idx_v = std::clamp(std::max(hand.pinch_index, hand.click_strength), 0.0f, 1.0f);
+        float mid_v = std::clamp(hand.pinch_middle, 0.0f, 1.0f);
+        float rng_v = std::clamp(hand.pinch_ring, 0.0f, 1.0f);
+        float pnk_v = std::clamp(hand.pinch_little, 0.0f, 1.0f);
+        float grp_v = std::clamp(std::max(hand.grasp_value, mid_v), 0.0f, 1.0f);
+
+        auto latch = [](bool& st, float v, float hi, float lo) {
+            if (st) {
+                if (v < lo) st = false;
+            } else if (v >= hi) {
+                st = true;
+            }
+            return st;
+        };
+        bool idx_c = latch(idx_latched_, idx_v, 0.70f, 0.50f);
+        bool mid_c = latch(mid_latched_, mid_v, 0.70f, 0.50f);
+        bool rng_c = latch(rng_latched_, rng_v, 0.75f, 0.55f);
+        bool pnk_c = latch(pnk_latched_, pnk_v, 0.75f, 0.55f);
+        bool grp_c = latch(grp_latched_, grp_v, 0.70f, 0.50f);
+        if (idx_c && !logged_first_pinch_) {
+            logged_first_pinch_ = true;
+            if (auto* log = vr::VRDriverLog()) {
+                char msg[160];
+                std::snprintf(msg, sizeof(msg),
+                              "[pico_linux] PicoHandDevice(%s) first index pinch click! idx=%.2f mid=%.2f grp=%.2f\n",
+                              is_left_ ? "L" : "R", idx_v, mid_v, grp_v);
+                log->Log(msg);
+            }
+        }
+
+        inp->UpdateScalarComponent(index_pinch_, idx_v, 0.0);
+        inp->UpdateBooleanComponent(index_pinch_click_, idx_c, 0.0);
+        inp->UpdateScalarComponent(middle_pinch_, mid_v, 0.0);
+        inp->UpdateBooleanComponent(middle_pinch_click_, mid_c, 0.0);
+        inp->UpdateScalarComponent(ring_pinch_, rng_v, 0.0);
+        inp->UpdateBooleanComponent(ring_pinch_click_, rng_c, 0.0);
+        inp->UpdateScalarComponent(pinky_pinch_, pnk_v, 0.0);
+        inp->UpdateBooleanComponent(pinky_pinch_click_, pnk_c, 0.0);
+        inp->UpdateScalarComponent(grip_val_, grp_v, 0.0);
+        inp->UpdateBooleanComponent(grip_click_, grp_c, 0.0);
+        inp->UpdateBooleanComponent(index_point_, (hand.aim_valid != 0) && (idx_v < 0.25f) && (grp_v < 0.25f), 0.0);
+
+        if (is_left_) {
+            bool sys_c = latch(sys_latched_, pnk_v, 0.85f, 0.60f);
+            inp->UpdateBooleanComponent(system_click_, sys_c, 0.0);
+        }
+
+        // Stream full 31-bone smoothed OpenVR Skeletal Input!
+        if (skeleton_ != vr::k_ulInvalidInputComponentHandle) {
             vr::VRBoneTransform_t bones[kOpenVrBoneCount]{};
-            BuildOpenVrSkeleton(is_left_, dev_pos, dev_rot, hand, bones);
+            BuildOpenVrSkeleton(is_left_, dev_pos, dev_rot, smoothed_hand_, bones);
             inp->UpdateSkeletonComponent(skeleton_, vr::VRSkeletalMotionRange_WithoutController,
                                          bones, kOpenVrBoneCount);
             inp->UpdateSkeletonComponent(skeleton_, vr::VRSkeletalMotionRange_WithController,
@@ -1926,22 +3904,49 @@ public:
     }
 
 private:
+    void ResetFilters() {
+        wrist_filter_.Reset();
+        palm_filter_.Reset();
+        tip_filter_.Reset();
+        for (auto& f : joint_filters_) f.Reset();
+        has_last_tp_ = false;
+        last_raw_hand_ = {};
+        idx_latched_ = false;
+        mid_latched_ = false;
+        rng_latched_ = false;
+        pnk_latched_ = false;
+        grp_latched_ = false;
+        sys_latched_ = false;
+    }
+
     bool is_left_;
+    bool was_connected_ = false;
+    bool has_last_tp_ = false;
+    bool logged_first_pinch_ = false;
+    bool idx_latched_ = false;
+    bool mid_latched_ = false;
+    bool rng_latched_ = false;
+    bool pnk_latched_ = false;
+    bool grp_latched_ = false;
+    bool sys_latched_ = false;
+    std::chrono::steady_clock::time_point last_tp_{};
+    BridgeHandData last_raw_hand_{};
     uint32_t object_id_ = vr::k_unTrackedDeviceIndexInvalid;
     vr::PropertyContainerHandle_t prop_container_ = vr::k_ulInvalidPropertyContainer;
     std::mutex mu_;
     vr::DriverPose_t pose_{};
 
-    bool hand_trig_latched_ = false;
-    bool hand_grip_latched_ = false;
-    bool hand_ax_latched_ = false;
-    bool hand_sys_latched_ = false;
+    OneEuroPoseFilter wrist_filter_{};
+    OneEuroPoseFilter palm_filter_{};
+    OneEuroPoseFilter tip_filter_{};
+    OneEuroPoseFilter joint_filters_[kHandJointCount]{};
+    BridgeHandData smoothed_hand_{};
 
-    vr::VRInputComponentHandle_t ax_click_{}, ax_touch_{}, by_click_{}, by_touch_{};
-    vr::VRInputComponentHandle_t trig_click_{}, trig_touch_{}, trig_val_{};
-    vr::VRInputComponentHandle_t grip_click_{}, grip_val_{};
-    vr::VRInputComponentHandle_t joy_click_{}, joy_touch_{}, joy_x_{}, joy_y_{};
-    vr::VRInputComponentHandle_t thumb_touch_{}, menu_click_{}, home_click_{}, haptic_{};
+    vr::VRInputComponentHandle_t index_pinch_{}, middle_pinch_{}, ring_pinch_{}, pinky_pinch_{};
+    vr::VRInputComponentHandle_t index_pinch_click_{}, middle_pinch_click_{}, ring_pinch_click_{}, pinky_pinch_click_{};
+    vr::VRInputComponentHandle_t grip_val_{}, grip_click_{}, index_point_{}, system_click_{}, haptic_{};
+    vr::VRInputComponentHandle_t pose_grip_ = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t pose_tip_ = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t skeleton_ = vr::k_ulInvalidInputComponentHandle;
 };
 
@@ -1960,10 +3965,14 @@ public:
         hmd_ = new PicoHmdDevice(eye_w, eye_h, fps, dp_mode, dp_rotation);
         left_ctrl_ = new PicoControllerDevice(true);
         right_ctrl_ = new PicoControllerDevice(false);
+        left_hand_ = new PicoHandDevice(true);
+        right_hand_ = new PicoHandDevice(false);
 
         vr::VRServerDriverHost()->TrackedDeviceAdded("PICO_HMD_LINUX", vr::TrackedDeviceClass_HMD, hmd_);
         vr::VRServerDriverHost()->TrackedDeviceAdded("PICO_CTRL_L_LINUX", vr::TrackedDeviceClass_Controller, left_ctrl_);
         vr::VRServerDriverHost()->TrackedDeviceAdded("PICO_CTRL_R_LINUX", vr::TrackedDeviceClass_Controller, right_ctrl_);
+        vr::VRServerDriverHost()->TrackedDeviceAdded("PICO_HAND_L_LINUX", vr::TrackedDeviceClass_Controller, left_hand_);
+        vr::VRServerDriverHost()->TrackedDeviceAdded("PICO_HAND_R_LINUX", vr::TrackedDeviceClass_Controller, right_hand_);
 
         running_.store(true);
         io_thread_ = std::thread(&PicoServerDriverProvider::BridgeLoop, this);
@@ -1983,6 +3992,8 @@ public:
         delete hmd_; hmd_ = nullptr;
         delete left_ctrl_; left_ctrl_ = nullptr;
         delete right_ctrl_; right_ctrl_ = nullptr;
+        delete left_hand_; left_hand_ = nullptr;
+        delete right_hand_; right_hand_ = nullptr;
         VR_CLEANUP_SERVER_DRIVER_CONTEXT();
     }
 
@@ -2053,14 +4064,18 @@ private:
                 if (left_ctrl_) {
                     left_ctrl_->UpdateFromBridge(pkt.left_active != 0, pkt.left_pos, pkt.left_rot,
                                                  pkt.left_lin_vel, pkt.left_ang_vel, pkt.left_buttons,
-                                                 pkt.left_joy_x, pkt.left_joy_y, pkt.left_trigger, pkt.left_grip,
-                                                 pkt.left_hand);
+                                                 pkt.left_joy_x, pkt.left_joy_y, pkt.left_trigger, pkt.left_grip);
                 }
                 if (right_ctrl_) {
                     right_ctrl_->UpdateFromBridge(pkt.right_active != 0, pkt.right_pos, pkt.right_rot,
                                                   pkt.right_lin_vel, pkt.right_ang_vel, pkt.right_buttons,
-                                                  pkt.right_joy_x, pkt.right_joy_y, pkt.right_trigger, pkt.right_grip,
-                                                  pkt.right_hand);
+                                                  pkt.right_joy_x, pkt.right_joy_y, pkt.right_trigger, pkt.right_grip);
+                }
+                if (left_hand_) {
+                    left_hand_->UpdateFromBridge(pkt.left_active != 0, pkt.left_hand);
+                }
+                if (right_hand_) {
+                    right_hand_->UpdateFromBridge(pkt.right_active != 0, pkt.right_hand);
                 }
             }
 
@@ -2075,6 +4090,8 @@ private:
     PicoHmdDevice* hmd_ = nullptr;
     PicoControllerDevice* left_ctrl_ = nullptr;
     PicoControllerDevice* right_ctrl_ = nullptr;
+    PicoHandDevice* left_hand_ = nullptr;
+    PicoHandDevice* right_hand_ = nullptr;
     std::atomic<bool> running_{false};
     std::thread io_thread_;
     std::mutex sock_mu_;

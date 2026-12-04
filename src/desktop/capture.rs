@@ -12,7 +12,10 @@
 //! `PicoDynamicPacket` (`kDynamic = 3`), or `kRaw = 0` and transmitted over the allocated
 //! PICO Connect video channel.
 
+use std::os::fd::AsRawFd;
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -21,14 +24,16 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
+use crate::desktop::virtual_display::{PipeWireSource, VirtualDisplayManager};
 use crate::media::dynamic_packet::{
     DynamicExtension, PicoDynamicHeader, PoseHeader, serialize_dynamic_extension_packet,
 };
 use crate::media::encoder::{
     CaptureSource, EncoderBackend, VideoEncoderConfig, VideoFrameSplitter,
-    build_ffmpeg_encoder_args, effective_backend, spawn_raw_rgb_encoder, spawn_stderr_drain,
+    build_ffmpeg_encoder_args, effective_backend, spawn_stderr_drain,
 };
 use crate::proto::ps_rpc::package_config::PackageType;
+use crate::proto::ps_rpc::video_codec_config::VideoCodecType;
 use crate::transport::tcp::PeerSender;
 
 fn now_ms() -> i64 {
@@ -80,13 +85,15 @@ fn package_desktop_au(package_type: PackageType, frame_index: u32, au: Bytes) ->
     }
 }
 
-/// Spawn a desktop video streaming task sending frames on `video_channel`.
+/// Spawn a desktop video streaming task sending frames on `video_channel` (updated dynamically
+/// when the HMD returns its remote RX channel in `SetStreamingSessionParamResponse`).
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_desktop_video_streamer(
     display_id: String,
-    video_channel: u8,
+    video_channel: Arc<AtomicU8>,
     package_type: PackageType,
     capture_source: CaptureSource,
-    pipewire_node_id: Option<u32>,
+    vdisp_mgr: VirtualDisplayManager,
     mut cfg: VideoEncoderConfig,
     sender: PeerSender,
     mut keyframe_rx: mpsc::Receiver<()>,
@@ -100,9 +107,10 @@ pub fn spawn_desktop_video_streamer(
     tokio::spawn(async move {
         let resolved_capture = match capture_source {
             CaptureSource::Auto => {
-                if pipewire_node_id.is_some()
-                    || (std::env::var("WAYLAND_DISPLAY").is_ok()
-                        && std::env::var("DISPLAY").is_err())
+                // On Wayland (e.g. KDE Plasma 6), WAYLAND_DISPLAY is set even when XWayland
+                // also sets DISPLAY=:0; always prefer PipeWire ScreenCast over X11 on Wayland!
+                if vdisp_mgr.pipewire_node_id(&display_id).await.is_some()
+                    || std::env::var("WAYLAND_DISPLAY").is_ok()
                 {
                     CaptureSource::PipeWire
                 } else if std::env::var("DISPLAY").is_ok() {
@@ -115,19 +123,35 @@ pub fn spawn_desktop_video_streamer(
         };
 
         if resolved_capture == CaptureSource::PipeWire {
-            let pw_node = pipewire_node_id
-                .map(|n| n.to_string())
-                .or_else(|| std::env::var("PICO_PW_NODE").ok());
-            if let Some(node) = pw_node {
+            // If the Wayland ScreenCast portal prompt is still waiting for user approval in the
+            // background, wait here without blocking PeerSession KeepAlive!
+            if vdisp_mgr.pipewire_node_id(&display_id).await.is_none()
+                && vdisp_mgr.is_physical_in_flight()
+            {
                 info!(
                     display = %display_id,
-                    channel = video_channel,
-                    pw_node = %node,
-                    "starting unified GStreamer PipeWire -> FFmpeg capture pipeline"
+                    "waiting for Wayland ScreenCast portal approval in background..."
                 );
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            return;
+                        }
+                    }
+                    _ = vdisp_mgr.wait_physical_attempt() => {}
+                }
+            }
+
+            let has_pw = vdisp_mgr.pipewire_node_id(&display_id).await.is_some()
+                || std::env::var("PICO_PW_NODE")
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .is_some();
+
+            if has_pw {
                 run_gstreamer_pipewire_capture(
                     display_id,
-                    node,
+                    vdisp_mgr,
                     video_channel,
                     package_type,
                     cfg,
@@ -186,7 +210,7 @@ pub fn spawn_desktop_video_streamer(
 
             info!(
                 display = %display_id,
-                channel = video_channel,
+                channel = video_channel.load(Ordering::Relaxed),
                 capture = ?effective_capture,
                 encoder = enc_name,
                 width = cfg.width,
@@ -241,7 +265,11 @@ pub fn spawn_desktop_video_streamer(
                 tokio::select! {
                     res = stop_rx.changed() => {
                         if res.is_err() || *stop_rx.borrow() {
-                            info!(display = %display_id, channel = video_channel, "stopping desktop video stream");
+                            info!(
+                                display = %display_id,
+                                channel = video_channel.load(Ordering::Relaxed),
+                                "stopping desktop video stream"
+                            );
                             let _ = child.kill().await;
                             break 'encoder_loop;
                         }
@@ -263,7 +291,8 @@ pub fn spawn_desktop_video_streamer(
                             Ok(n) => {
                                 for au in splitter.push(&buf[..n]) {
                                     let pkt = package_desktop_au(package_type, frame_index, au);
-                                    sender.try_send_video(video_channel, pkt);
+                                    let ch = video_channel.load(Ordering::Relaxed);
+                                    sender.try_send_video(ch, pkt);
                                     frame_index = frame_index.wrapping_add(1);
                                     frames_this_run += 1;
                                 }
@@ -296,125 +325,497 @@ pub fn spawn_desktop_video_streamer(
     });
 }
 
+fn gst_nvenc_element(codec: VideoCodecType) -> Option<(&'static str, &'static str)> {
+    let pair = match codec {
+        VideoCodecType::KH265 => ("nvh265enc", "video/x-h265,stream-format=byte-stream,alignment=au"),
+        VideoCodecType::KH264 => ("nvh264enc", "video/x-h264,stream-format=byte-stream,alignment=au"),
+        _ => return None,
+    };
+    let ok = std::process::Command::new("gst-inspect-1.0")
+        .arg(pair.0)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ok { Some(pair) } else { None }
+}
+
+/// Low-latency Wayland ScreenCast PipeWire capture & encode pipeline.
+/// - On NVIDIA GPUs with GStreamer `nvcodec` (`cudaupload` + `nvh265enc`/`nvh264enc`), runs a
+///   SINGLE-PROCESS 100% GPU pipeline directly from PipeWire BGRx/BGRA/NV12 into NVENC with ZERO
+///   CPU color conversion, ZERO CPU scaling, and ZERO raw-pixel pipe copy (~2-4ms latency, 60-144fps!).
+/// - On AMD/Intel/Software or AV1, falls back to kernel-piped `gst-launch-1.0 -> ffmpeg`.
+/// Opens a fresh exclusive `OpenPipeWireRemote` FD per launch so multi-display and IDR restarts
+/// never share or corrupt a PipeWire Unix socket.
 #[allow(clippy::too_many_arguments)]
 async fn run_gstreamer_pipewire_capture(
     display_id: String,
-    pw_node: String,
-    video_channel: u8,
+    vdisp_mgr: VirtualDisplayManager,
+    video_channel: Arc<AtomicU8>,
     package_type: PackageType,
     cfg: VideoEncoderConfig,
     sender: PeerSender,
-    keyframe_rx: mpsc::Receiver<()>,
+    mut keyframe_rx: mpsc::Receiver<()>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
-    let caps = format!(
-        "video/x-raw,format=RGB,width={},height={},framerate={}/1",
-        cfg.width, cfg.height, cfg.fps
-    );
-    let path_arg = format!("path={pw_node}");
-    let mut child = match Command::new("gst-launch-1.0")
-        .args([
-            "-q",
-            "pipewiresrc",
-            &path_arg,
-            "do-timestamp=true",
-            "!",
-            "videoconvert",
-            "!",
-            "videoscale",
-            "!",
-            &caps,
-            "!",
-            "fdsink",
-            "fd=1",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            warn!(display = %display_id, "gst-launch-1.0 unavailable ({e})");
-            while !*stop_rx.borrow() {
-                if stop_rx.changed().await.is_err() {
-                    break;
-                }
-            }
-            return;
-        }
+    let mut backend = effective_backend(cfg.backend);
+    let mut frame_index: u32 = 1;
+    let mut last_kf_restart = Instant::now() - Duration::from_secs(5);
+    let mut skip_portal_fd = false;
+    let mut direct_gst_nvenc = if backend == EncoderBackend::Nvenc {
+        gst_nvenc_element(cfg.codec)
+    } else {
+        None
     };
 
-    let mut stdout = child.stdout.take().unwrap();
-    if let Some(stderr) = child.stderr.take() {
-        spawn_stderr_drain(stderr, "pipewire-gst");
-    }
-
-    let (raw_tx, raw_rx) = mpsc::channel::<(Vec<u8>, ())>(4);
-    let (enc_tx, mut enc_rx) = mpsc::channel::<(Bytes, Option<()>)>(8);
-
-    // Spawn unified FFmpeg encoder (NVENC / VA-API / Software, H.264 / H.265 / AV1, keyframe recovery)
-    let enc_stop = stop_rx.clone();
-    spawn_raw_rgb_encoder(cfg.clone(), raw_rx, enc_tx, keyframe_rx, enc_stop);
-
-    // Spawn AU packetizer & sender task
-    let mut send_stop = stop_rx.clone();
-    let send_task = tokio::spawn(async move {
-        let mut frame_index: u32 = 1;
-        loop {
-            tokio::select! {
-                res = send_stop.changed() => {
-                    if res.is_err() || *send_stop.borrow() {
-                        break;
-                    }
-                }
-                maybe_au = enc_rx.recv() => {
-                    let Some((au, _)) = maybe_au else { break };
-                    let pkt = package_desktop_au(package_type, frame_index, au);
-                    sender.try_send_video(video_channel, pkt);
-                    frame_index = frame_index.wrapping_add(1);
-                }
-            }
-        }
-    });
-
-    // Read exact RGB24 frames from GStreamer stdout and forward into raw_tx
-    let frame_bytes = (cfg.width as usize) * (cfg.height as usize) * 3;
-    let mut frame_buf = vec![0u8; frame_bytes];
-    let mut filled = 0usize;
-
-    loop {
-        tokio::select! {
-            res = stop_rx.changed() => {
-                if res.is_err() || *stop_rx.borrow() {
+    'pipeline_loop: while !*stop_rx.borrow() {
+        let pw = match vdisp_mgr.open_pipewire_source(&display_id).await {
+            Some(src) => src,
+            None => match std::env::var("PICO_PW_NODE")
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+            {
+                Some(node_id) => PipeWireSource {
+                    node_id,
+                    pw_fd: None,
+                    crop: None,
+                    capture_size: None,
+                },
+                None => {
+                    warn!(display = %display_id, "PipeWire source unavailable on pipeline launch");
                     break;
                 }
+            },
+        };
+
+        let use_fd = pw.pw_fd.is_some() && !skip_portal_fd;
+        let path_arg = format!("path={}", pw.node_id);
+
+        // ---- FAST PATH: Single-process GStreamer PipeWire -> CUDA -> NVENC (zero CPU convert/scale!) ----
+        if let Some((nv_enc, out_caps)) = direct_gst_nvenc {
+            let mut gst_args: Vec<String> = vec!["-q".into(), "pipewiresrc".into()];
+            if use_fd {
+                gst_args.push("fd=3".into());
             }
-            res = stdout.read(&mut frame_buf[filled..]) => {
-                match res {
-                    Ok(0) => {
-                        debug!(display = %display_id, "GStreamer PipeWire capture EOF");
-                        break;
+            gst_args.extend([
+                path_arg.clone(),
+                "do-timestamp=true".into(),
+                "keepalive-time=16".into(),
+                "max-buffers=2".into(),
+                "!".into(),
+                "queue".into(),
+                "max-size-buffers=2".into(),
+                "leaky=downstream".into(),
+            ]);
+            if let Some(crop) = pw.crop.filter(|c| !c.is_empty()) {
+                gst_args.extend([
+                    "!".into(),
+                    "videocrop".into(),
+                    format!("left={}", crop.left),
+                    format!("top={}", crop.top),
+                    format!("right={}", crop.right),
+                    format!("bottom={}", crop.bottom),
+                ]);
+            }
+            let bitrate_kbps = cfg.bitrate_kbps.clamp(4_000, 80_000);
+            gst_args.extend([
+                "!".into(),
+                "cudaupload".into(),
+                "!".into(),
+                nv_enc.into(),
+                "preset=p1".into(),
+                "tune=low-latency".into(),
+                "zerolatency=true".into(),
+                "rc-mode=cbr".into(),
+                format!("bitrate={bitrate_kbps}"),
+                format!("gop-size={}", cfg.gop.max(30)),
+                "repeat-sequence-header=true".into(),
+                "bframes=0".into(),
+                "aud=false".into(),
+                "!".into(),
+                out_caps.into(),
+                "!".into(),
+                "fdsink".into(),
+                "fd=1".into(),
+            ]);
+
+            let mut gst_cmd = Command::new("gst-launch-1.0");
+            gst_cmd
+                .args(&gst_args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            if use_fd {
+                if let Some(ref owned_fd) = pw.pw_fd {
+                    let raw_fd = owned_fd.as_raw_fd();
+                    unsafe {
+                        gst_cmd.pre_exec(move || {
+                            if libc::dup2(raw_fd, 3) < 0 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                            Ok(())
+                        });
                     }
-                    Ok(n) => {
-                        filled += n;
-                        if filled == frame_bytes {
-                            let frame = std::mem::replace(&mut frame_buf, vec![0u8; frame_bytes]);
-                            filled = 0;
-                            // Drop frame if encoder is temporarily busy to preserve minimum latency
-                            let _ = raw_tx.try_send((frame, ()));
+                }
+            }
+
+            info!(
+                display = %display_id,
+                channel = video_channel.load(Ordering::Relaxed),
+                pw_node = pw.node_id,
+                use_portal_fd = use_fd,
+                encoder = nv_enc,
+                capture_size = ?pw.capture_size,
+                bitrate_kbps,
+                "starting direct GPU PipeWire -> CUDA -> NVENC desktop stream"
+            );
+
+            let mut gst_child = match gst_cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!(display = %display_id, "gst-launch-1.0 spawn failed ({e}); falling back to FFmpeg");
+                    direct_gst_nvenc = None;
+                    continue;
+                }
+            };
+            drop(pw.pw_fd);
+
+            let mut stdout = gst_child.stdout.take().unwrap();
+            if let Some(stderr) = gst_child.stderr.take() {
+                spawn_stderr_drain(stderr, "pipewire-nvenc-gst");
+            }
+
+            let mut splitter = VideoFrameSplitter::new(cfg.codec);
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut frames_this_run: u64 = 0;
+            let mut restart_for_keyframe = false;
+
+            loop {
+                tokio::select! {
+                    res = stop_rx.changed() => {
+                        if res.is_err() || *stop_rx.borrow() {
+                            info!(
+                                display = %display_id,
+                                channel = video_channel.load(Ordering::Relaxed),
+                                frames = frames_this_run,
+                                "stopping GPU PipeWire desktop video stream"
+                            );
+                            let _ = gst_child.kill().await;
+                            break 'pipeline_loop;
                         }
                     }
-                    Err(e) => {
-                        debug!(display = %display_id, "GStreamer PipeWire read error: {e}");
+                    Some(()) = keyframe_rx.recv() => {
+                        if last_kf_restart.elapsed() >= Duration::from_millis(250) {
+                            last_kf_restart = Instant::now();
+                            debug!(display = %display_id, "keyframe requested -> restarting GPU PipeWire encoder for immediate IDR");
+                            restart_for_keyframe = true;
+                            break;
+                        }
+                    }
+                    res = stdout.read(&mut buf) => {
+                        match res {
+                            Ok(0) => {
+                                warn!(display = %display_id, encoder = nv_enc, frames = frames_this_run, use_portal_fd = use_fd, "GPU PipeWire stream EOF");
+                                break;
+                            }
+                            Ok(n) => {
+                                for au in splitter.push(&buf[..n]) {
+                                    let pkt = package_desktop_au(package_type, frame_index, au);
+                                    let ch = video_channel.load(Ordering::Relaxed);
+                                    if frames_this_run == 0 {
+                                        info!(
+                                            display = %display_id,
+                                            channel = ch,
+                                            bytes = pkt.len(),
+                                            "first GPU PipeWire desktop video frame transmitted to HMD"
+                                        );
+                                    }
+                                    sender.try_send_video(ch, pkt);
+                                    frame_index = frame_index.wrapping_add(1);
+                                    frames_this_run += 1;
+                                }
+                            }
+                            Err(e) => {
+                                warn!(display = %display_id, "GPU PipeWire read error: {e}");
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let _ = gst_child.kill().await;
+            if restart_for_keyframe {
+                continue;
+            }
+            if frames_this_run == 0 {
+                if use_fd {
+                    warn!(display = %display_id, "GPU PipeWire with portal fd=3 produced 0 frames; retrying direct PipeWire socket");
+                    skip_portal_fd = true;
+                    continue;
+                }
+                warn!(display = %display_id, "direct GStreamer NVENC produced 0 frames; falling back to PipeWire -> FFmpeg");
+                direct_gst_nvenc = None;
+                skip_portal_fd = false;
+                continue;
+            }
+            break;
+        }
+
+        // ---- FALLBACK PATH: PipeWire (GStreamer) -> FFmpeg (VA-API / Software / AV1) ----
+        let (enc_w, enc_h) = pw.capture_size.unwrap_or((cfg.width, cfg.height));
+        let enc_w = enc_w.min(cfg.width).max(320) & !1;
+        let enc_h = enc_h.min(cfg.height).max(240) & !1;
+        let size_arg = format!("{enc_w}x{enc_h}");
+        let fps_arg = cfg.fps.to_string();
+        let gst_caps = format!("video/x-raw,format=NV12,width={enc_w},height={enc_h}");
+
+        let mut gst_args: Vec<String> = vec!["-q".into(), "pipewiresrc".into()];
+        if use_fd {
+            gst_args.push("fd=3".into());
+        }
+        gst_args.extend([
+            path_arg,
+            "do-timestamp=true".into(),
+            "keepalive-time=16".into(),
+            "max-buffers=2".into(),
+            "!".into(),
+            "queue".into(),
+            "max-size-buffers=2".into(),
+            "leaky=downstream".into(),
+        ]);
+        if let Some(crop) = pw.crop.filter(|c| !c.is_empty()) {
+            gst_args.extend([
+                "!".into(),
+                "videocrop".into(),
+                format!("left={}", crop.left),
+                format!("top={}", crop.top),
+                format!("right={}", crop.right),
+                format!("bottom={}", crop.bottom),
+            ]);
+        }
+        gst_args.extend([
+            "!".into(),
+            "videoconvert".into(),
+            "n-threads=4".into(),
+            "!".into(),
+            "videoscale".into(),
+            "n-threads=4".into(),
+            "add-borders=false".into(),
+            "!".into(),
+            gst_caps,
+            "!".into(),
+            "fdsink".into(),
+            "fd=1".into(),
+        ]);
+
+        let mut gst_cmd = Command::new("gst-launch-1.0");
+        gst_cmd
+            .args(&gst_args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if use_fd {
+            if let Some(ref owned_fd) = pw.pw_fd {
+                let raw_fd = owned_fd.as_raw_fd();
+                // SAFETY: `dup2` is async-signal-safe and clears `FD_CLOEXEC` on fd 3 for the child.
+                unsafe {
+                    gst_cmd.pre_exec(move || {
+                        if libc::dup2(raw_fd, 3) < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+            }
+        }
+
+        let mut gst_child = match gst_cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(display = %display_id, "gst-launch-1.0 unavailable ({e})");
+                while !*stop_rx.borrow() {
+                    if stop_rx.changed().await.is_err() {
                         break;
+                    }
+                }
+                return;
+            }
+        };
+        // Drop parent's copy of the exclusive PipeWire remote fd now that the child inherited fd 3.
+        drop(pw.pw_fd);
+
+        if let Some(stderr) = gst_child.stderr.take() {
+            spawn_stderr_drain(stderr, "pipewire-gst");
+        }
+        let gst_stdout_std: Stdio = match gst_child
+            .stdout
+            .take()
+            .and_then(|s| s.into_owned_fd().ok())
+        {
+            Some(fd) => Stdio::from(fd),
+            None => {
+                let _ = gst_child.kill().await;
+                warn!(display = %display_id, "failed to convert gst-launch stdout to raw fd");
+                return;
+            }
+        };
+
+        let mut ff_cfg = cfg.clone();
+        ff_cfg.width = enc_w;
+        ff_cfg.height = enc_h;
+        let (enc_name, pre_input, post_input) = build_ffmpeg_encoder_args(&ff_cfg, backend, None);
+        let mut ff_args: Vec<String> = vec![
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-fflags".into(),
+            "nobuffer".into(),
+            "-flags".into(),
+            "low_delay".into(),
+            "-probesize".into(),
+            "32".into(),
+            "-analyzeduration".into(),
+            "0".into(),
+        ];
+        ff_args.extend(pre_input);
+        ff_args.extend([
+            "-f".into(),
+            "rawvideo".into(),
+            "-pix_fmt".into(),
+            "nv12".into(),
+            "-s".into(),
+            size_arg,
+            "-framerate".into(),
+            fps_arg,
+            "-i".into(),
+            "pipe:0".into(),
+        ]);
+        ff_args.extend(post_input);
+
+        info!(
+            display = %display_id,
+            channel = video_channel.load(Ordering::Relaxed),
+            pw_node = pw.node_id,
+            use_portal_fd = use_fd,
+            encoder = enc_name,
+            width = enc_w,
+            height = enc_h,
+            fps = cfg.fps,
+            bitrate_kbps = cfg.bitrate_kbps,
+            "starting PipeWire -> FFmpeg desktop video stream"
+        );
+
+        let mut ff_child = match Command::new("ffmpeg")
+            .args(&ff_args)
+            .stdin(gst_stdout_std)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = gst_child.kill().await;
+                if backend != EncoderBackend::Software {
+                    warn!(display = %display_id, encoder = enc_name, "ffmpeg spawn failed ({e}); falling back to software");
+                    backend = EncoderBackend::Software;
+                    continue;
+                }
+                warn!(display = %display_id, "ffmpeg unavailable ({e})");
+                return;
+            }
+        };
+
+        let mut stdout = ff_child.stdout.take().unwrap();
+        if let Some(stderr) = ff_child.stderr.take() {
+            spawn_stderr_drain(stderr, "desktop-pw-ffmpeg");
+        }
+
+        let mut splitter = VideoFrameSplitter::new(cfg.codec);
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut frames_this_run: u64 = 0;
+        let mut restart_for_keyframe = false;
+
+        loop {
+            tokio::select! {
+                res = stop_rx.changed() => {
+                    if res.is_err() || *stop_rx.borrow() {
+                        info!(
+                            display = %display_id,
+                            channel = video_channel.load(Ordering::Relaxed),
+                            frames = frames_this_run,
+                            "stopping PipeWire desktop video stream"
+                        );
+                        let _ = ff_child.kill().await;
+                        let _ = gst_child.kill().await;
+                        break 'pipeline_loop;
+                    }
+                }
+                Some(()) = keyframe_rx.recv() => {
+                    if last_kf_restart.elapsed() >= Duration::from_millis(250) {
+                        last_kf_restart = Instant::now();
+                        debug!(display = %display_id, "keyframe requested -> restarting PipeWire encoder for immediate IDR");
+                        restart_for_keyframe = true;
+                        break;
+                    }
+                }
+                res = stdout.read(&mut buf) => {
+                    match res {
+                        Ok(0) => {
+                            warn!(display = %display_id, encoder = enc_name, frames = frames_this_run, use_portal_fd = use_fd, "PipeWire desktop ffmpeg EOF");
+                            break;
+                        }
+                        Ok(n) => {
+                            for au in splitter.push(&buf[..n]) {
+                                let pkt = package_desktop_au(package_type, frame_index, au);
+                                let ch = video_channel.load(Ordering::Relaxed);
+                                if frames_this_run == 0 {
+                                    info!(
+                                        display = %display_id,
+                                        channel = ch,
+                                        bytes = pkt.len(),
+                                        "first PipeWire desktop video frame transmitted to HMD"
+                                    );
+                                }
+                                sender.try_send_video(ch, pkt);
+                                frame_index = frame_index.wrapping_add(1);
+                                frames_this_run += 1;
+                            }
+                        }
+                        Err(e) => {
+                            warn!(display = %display_id, "PipeWire desktop ffmpeg read error: {e}");
+                            break;
+                        }
                     }
                 }
             }
         }
-    }
 
-    drop(raw_tx);
-    let _ = child.kill().await;
-    let _ = send_task.await;
+        let _ = ff_child.kill().await;
+        let _ = gst_child.kill().await;
+
+        if restart_for_keyframe {
+            continue;
+        }
+        if frames_this_run == 0 && use_fd {
+            warn!(
+                display = %display_id,
+                "PipeWire capture with portal fd=3 produced 0 frames; retrying direct PipeWire socket"
+            );
+            skip_portal_fd = true;
+            continue;
+        }
+        if frames_this_run == 0 && backend != EncoderBackend::Software {
+            warn!(
+                display = %display_id,
+                encoder = enc_name,
+                "PipeWire hardware encoder produced 0 frames; falling back to software encoder"
+            );
+            backend = EncoderBackend::Software;
+            continue;
+        }
+        break;
+    }
 }

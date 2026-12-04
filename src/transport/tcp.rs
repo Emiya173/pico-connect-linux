@@ -842,8 +842,10 @@ fn spawn_tcp_transport_internal(
     tokio::spawn(async move {
         let mut cur_stream = stream;
         let mut cur_in_tx = in_tx;
+        let mut fast_fail_streak: u32 = 0;
 
         loop {
+            let conn_started_at = Instant::now();
             configure_tcp_stream(&cur_stream);
             let (reader, writer) = cur_stream.into_split();
             let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -919,6 +921,20 @@ fn spawn_tcp_transport_internal(
             cur_in_tx = returned_in;
 
             if w_closed || r_closed || cur_in_tx.is_closed() {
+                break;
+            }
+
+            if conn_started_at.elapsed() < Duration::from_millis(500) {
+                fast_fail_streak = fast_fail_streak.saturating_add(1);
+            } else {
+                fast_fail_streak = 0;
+            }
+            if fast_fail_streak >= 3 && matches!(mode, ReconnectMode::Client { .. }) {
+                warn!(
+                    peer = %addr_sup,
+                    streak = fast_fail_streak,
+                    "[reconnect-diag][client] peer immediately rejected PRC1 reconnect repeatedly; closing stale session"
+                );
                 break;
             }
 

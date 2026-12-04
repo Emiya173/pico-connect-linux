@@ -255,14 +255,19 @@ impl EyeTrackingSnapshot {
             }
         }
         if let Some(g) = &ev.gaze_data {
-            self.left_gaze_2d = [
-                sanitize_f32(g.left_eye_gaze_x, 0.0, 1.0),
-                sanitize_f32(g.left_eye_gaze_y, 0.0, 1.0),
-            ];
-            self.right_gaze_2d = [
-                sanitize_f32(g.right_eye_gaze_x, 0.0, 1.0),
-                sanitize_f32(g.right_eye_gaze_y, 0.0, 1.0),
-            ];
+            // HMD `OpenXrProgramImpl::TransformScreenToEye` emits 2D gaze in OpenGL NDC
+            // `[-1.0, +1.0]` (X: -1=left..+1=right, Y: -1=bottom..+1=top).
+            // Convert to normalized `[0.0, 1.0]` top-down UV matching `AADTModuleGLES` & Vulkan.
+            let ndc_to_uv = |nx: f32, ny: f32| -> [f32; 2] {
+                if !nx.is_finite() || !ny.is_finite() {
+                    return [0.5, 0.5];
+                }
+                let u = ((nx.clamp(-1.0, 1.0) + 1.0) * 0.5).clamp(0.0, 1.0);
+                let v = (1.0 - (ny.clamp(-1.0, 1.0) + 1.0) * 0.5).clamp(0.0, 1.0);
+                [u, v]
+            };
+            self.left_gaze_2d = ndc_to_uv(g.left_eye_gaze_x, g.left_eye_gaze_y);
+            self.right_gaze_2d = ndc_to_uv(g.right_eye_gaze_x, g.right_eye_gaze_y);
         }
     }
 }
@@ -835,5 +840,21 @@ mod tests {
         assert!(yaw.abs() < 1e-3);
         let eye_y = sanitize_f32(-pitch / 35.0, -1.0, 1.0);
         assert!(eye_y > 0.7);
+
+        // EyeGazeData2D is OpenGL NDC [-1, +1] (Y-up) -> normalized top-down UV [0, 1]
+        let mut eye = EyeTrackingSnapshot::default();
+        eye.update_from_proto(&EyeTrackingDataEvent {
+            gaze_data: Some(crate::proto::ps_rpc::EyeGazeData2D {
+                left_eye_gaze_x: 0.0,
+                left_eye_gaze_y: 0.0,
+                right_eye_gaze_x: -1.0,
+                right_eye_gaze_y: 1.0,
+            }),
+            ..Default::default()
+        });
+        assert!((eye.left_gaze_2d[0] - 0.5).abs() < 1e-6);
+        assert!((eye.left_gaze_2d[1] - 0.5).abs() < 1e-6);
+        assert!(eye.right_gaze_2d[0].abs() < 1e-6);
+        assert!(eye.right_gaze_2d[1].abs() < 1e-6);
     }
 }

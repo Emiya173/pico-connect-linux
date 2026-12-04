@@ -97,7 +97,6 @@ pub fn resolve_ffmpeg_encoder(
                 "-zerolatency", "1",
                 "-rc", "cbr",
                 "-forced-idr", "1",
-                "-repeat-headers", "1",
                 "-bf", "0",
             ],
         ),
@@ -109,7 +108,6 @@ pub fn resolve_ffmpeg_encoder(
                 "-zerolatency", "1",
                 "-rc", "cbr",
                 "-forced-idr", "1",
-                "-repeat-headers", "1",
                 "-bf", "0",
             ],
         ),
@@ -240,7 +238,7 @@ pub fn spawn_stderr_drain(stderr: tokio::process::ChildStderr, label: &'static s
         let mut lines = BufReader::new(stderr).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             if !line.trim().is_empty() {
-                debug!(source = label, "ffmpeg stderr: {line}");
+                warn!(source = label, "subprocess stderr: {line}");
             }
         }
     });
@@ -466,6 +464,18 @@ fn find_start_code(buf: &[u8], from: usize) -> Option<(usize, usize)> {
 /// - drained stderr pipe so FFmpeg never deadlocks.
 pub fn spawn_raw_rgb_encoder<M: Send + Sync + 'static>(
     cfg: VideoEncoderConfig,
+    raw_rx: mpsc::Receiver<(Vec<u8>, M)>,
+    encoded_tx: mpsc::Sender<(Bytes, Option<M>)>,
+    keyframe_rx: mpsc::Receiver<()>,
+    stop_rx: watch::Receiver<bool>,
+) {
+    spawn_raw_frame_encoder(cfg, "rgb24", raw_rx, encoded_tx, keyframe_rx, stop_rx);
+}
+
+/// Spawn an FFmpeg raw-frame stdin (`rgb24` or `rgba`) -> encoded Access Unit stdout pipeline.
+pub fn spawn_raw_frame_encoder<M: Send + Sync + 'static>(
+    cfg: VideoEncoderConfig,
+    input_pix_fmt: &'static str,
     mut raw_rx: mpsc::Receiver<(Vec<u8>, M)>,
     encoded_tx: mpsc::Sender<(Bytes, Option<M>)>,
     mut keyframe_rx: mpsc::Receiver<()>,
@@ -482,14 +492,27 @@ pub fn spawn_raw_rgb_encoder<M: Send + Sync + 'static>(
 
             let size_arg = format!("{}x{}", cfg.width, cfg.height);
             let fps_arg = cfg.fps.max(1).to_string();
-            let (enc_name, pre_args, post_args) =
+            let (enc_name, pre_args, mut post_args) =
                 build_ffmpeg_encoder_args(&cfg, active_backend, None);
+            // When feeding 4-byte `rgb0`/`rgba` frames into 8-bit NVENC, keep `-pix_fmt rgb0`
+            // so NVIDIA NVENC performs RGB->YUV420p conversion directly on GPU (zero CPU swscale!).
+            if enc_name.contains("nvenc")
+                && !(cfg.bit_depth_10 && cfg.codec == VideoCodecType::KH265)
+                && (input_pix_fmt == "rgb0" || input_pix_fmt == "rgba")
+            {
+                for i in 0..post_args.len().saturating_sub(1) {
+                    if post_args[i] == "-pix_fmt" && post_args[i + 1] == "yuv420p" {
+                        post_args[i + 1] = "rgb0".into();
+                        break;
+                    }
+                }
+            }
 
             let mut args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "warning".into()];
             args.extend(pre_args);
             args.extend([
                 "-f".into(), "rawvideo".into(),
-                "-pix_fmt".into(), "rgb24".into(),
+                "-pix_fmt".into(), input_pix_fmt.into(),
                 "-video_size".into(), size_arg,
                 "-framerate".into(), fps_arg,
                 "-i".into(), "pipe:0".into(),

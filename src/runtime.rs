@@ -40,14 +40,26 @@ pub enum TrackingControlCmd {
     SetHalfFrameRate(bool),
     /// Enable/disable PC-to-HMD reverse mouse/keyboard sharing (`PCHEnableEvent`)
     SetPchEnabled(bool),
-    /// Activate/deactivate HMD cursor focus (`PCHActiveEvent`)
+    /// Activate/deactivate HMD cursor focus (`PCHRequestEvent` with exact exit display & edge coords)
     SetPchActive { active: bool, show_cursor: bool },
+    /// Request PCH edge handover to/from HMD (`PCHRequestEvent` only — no `PCHActiveEvent` bounce!)
+    SetPchRequest {
+        active: bool,
+        display_id: u64,
+        pos_x: f32,
+        pos_y: f32,
+    },
     /// Forward a PC mouse or keyboard event to the headset while PCH is active (`InputDeviceEvent`)
     SendPchInput(InputDeviceEvent),
+    /// Notify Wayland InputCapture portal to release cursor back to PC desktop (HMD returned focus).
+    /// Optional `cursor_pos` is the Wayland logical `(x, y)` coordinate to warp the desktop cursor to.
+    ReleasePchCapture { cursor_pos: Option<(f64, f64)> },
     /// Update PC monitor layout coordinates (`UpdateDisplayLayoutEvent` + `PCHWindowMapEvent`)
     UpdateDisplayLayout(Vec<DisplayInfo>),
     /// Toggle whether HMD/GUI layout changes are also applied to Linux desktop (`kscreen-doctor`/`xrandr`)
     SetSyncLayoutToOs(bool),
+    /// Notify active HMD session(s) when SteamVR `driver_pico_linux.so` connects or disconnects
+    SteamVrDriverStateChanged(bool),
     /// Live sync VR resolution / refresh rate / DP-VR settings from GUI to active PeerSession(s)
     UpdateVrConfig {
         dpvr_mode: bool,
@@ -81,6 +93,9 @@ pub struct RuntimeState {
     pub steamvr_driver_connected: bool,
     pub pch_active: bool,
     pub pch_portal_status: String,
+    /// True while a desktop Wayland portal dialog (e.g. KDE Create Virtual Display) is open,
+    /// temporarily suppressing PCH edge-barrier capture so the user can always interact with it.
+    pub portal_dialog_active: bool,
     pub displays: Vec<DisplayInfo>,
     pub displays_revision: u64,
     pub logs: VecDeque<String>,
@@ -96,6 +111,7 @@ impl Default for RuntimeState {
             steamvr_driver_connected: false,
             pch_active: false,
             pch_portal_status: "Inactive".to_string(),
+            portal_dialog_active: false,
             displays: Vec::new(),
             displays_revision: 0,
             logs: VecDeque::new(),
@@ -150,6 +166,7 @@ pub struct RuntimeHandle {
     pub pch_input_tx: broadcast::Sender<InputDeviceEvent>,
     pub manual_connect_tx: mpsc::Sender<SocketAddr>,
     live_cfg: Arc<RwLock<ServerConfig>>,
+    auto_pch_portal: Mutex<Option<PchPortalHandle>>,
     stop_tx: watch::Sender<bool>,
 }
 
@@ -157,6 +174,11 @@ impl RuntimeHandle {
     pub fn stop(&self) {
         let already_stopped = *self.stop_tx.borrow();
         let _ = self.stop_tx.send(true);
+        if let Ok(mut guard) = self.auto_pch_portal.lock() {
+            if let Some(h) = guard.take() {
+                h.stop();
+            }
+        }
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let mgr = self.vdisp_mgr.clone();
             rt.spawn(async move {
@@ -230,6 +252,11 @@ impl RuntimeHandle {
     }
 
     pub fn start_pch_edge_barrier(&self, edge: PchEdge) -> PchPortalHandle {
+        if let Ok(mut guard) = self.auto_pch_portal.lock() {
+            if let Some(prev) = guard.take() {
+                prev.stop();
+            }
+        }
         spawn_wayland_pch_barrier(
             edge,
             self.tracking_cmd_tx.clone(),
@@ -270,10 +297,17 @@ pub async fn start_server_runtime(
 
     let vdisp_mgr = VirtualDisplayManager::new();
 
-    // Populate initial display list off the Tokio async worker thread
+    // Populate initial display list off the Tokio async worker thread, and pre-warm
+    // the Wayland ScreenCast portal in the background so KeepAlive is never blocked
+    // when the headset later sends StartDisplayStreamingRequest.
     {
         let st_c = Arc::clone(&status);
         let mgr_c = vdisp_mgr.clone();
+        let prewarm_portal = matches!(
+            cfg.capture_source,
+            crate::media::encoder::CaptureSource::Auto
+                | crate::media::encoder::CaptureSource::PipeWire
+        ) && std::env::var("WAYLAND_DISPLAY").is_ok();
         tokio::spawn(async move {
             let mut displays = tokio::task::spawn_blocking(detect_displays)
                 .await
@@ -284,8 +318,11 @@ pub async fn start_server_runtime(
                 }
             }
             if let Ok(mut guard) = st_c.write() {
-                guard.displays = displays;
+                guard.displays = displays.clone();
                 guard.displays_revision = guard.displays_revision.wrapping_add(1);
+            }
+            if prewarm_portal {
+                mgr_c.ensure_physical_monitors_bg(displays);
             }
         });
     }
@@ -310,6 +347,7 @@ pub async fn start_server_runtime(
     );
     {
         let st_c = Arc::clone(&status);
+        let cmd_c = tracking_cmd_tx.clone();
         let mut stop_c = stop_rx.clone();
         tokio::spawn(async move {
             loop {
@@ -328,6 +366,7 @@ pub async fn start_server_runtime(
                                 "SteamVR driver disconnected"
                             });
                         }
+                        let _ = cmd_c.send(TrackingControlCmd::SteamVrDriverStateChanged(connected));
                     }
                 }
             }
@@ -374,6 +413,19 @@ pub async fn start_server_runtime(
         spawn_usb_watcher(usb_tx, stop_rx.clone());
     }
 
+    // Automatically arm Wayland InputCapture edge barriers when PCH is enabled on Wayland
+    // so both CLI and GUI users can slide the mouse off any desktop edge directly into the HMD.
+    let auto_pch_handle = if cfg.pch_enabled && std::env::var("WAYLAND_DISPLAY").is_ok() {
+        Some(spawn_wayland_pch_barrier(
+            PchEdge::All,
+            tracking_cmd_tx.clone(),
+            pch_input_tx.clone(),
+            Arc::clone(&status),
+        ))
+    } else {
+        None
+    };
+
     let handle = RuntimeHandle {
         status: Arc::clone(&status),
         vr_hub: Arc::clone(&vr_hub),
@@ -383,6 +435,7 @@ pub async fn start_server_runtime(
         pch_input_tx: pch_input_tx.clone(),
         manual_connect_tx,
         live_cfg: Arc::clone(&live_cfg),
+        auto_pch_portal: Mutex::new(auto_pch_handle),
         stop_tx: stop_tx.clone(),
     };
 
@@ -425,6 +478,7 @@ pub async fn start_server_runtime(
                                             Some(s_rx),
                                         )
                                         .with_pch_input(p_tx.subscribe())
+                                        .with_tracking_cmd_tx(t_tx)
                                         .with_virtual_displays(vd);
                                         sess.run(rx, false).await;
                                     }
@@ -452,6 +506,7 @@ pub async fn start_server_runtime(
                         Some(stop_rx.clone()),
                     )
                     .with_pch_input(pch_input_tx.subscribe())
+                    .with_tracking_cmd_tx(tracking_cmd_tx.clone())
                     .with_virtual_displays(vdisp_mgr.clone());
                     tokio::spawn(async move {
                         sess.run(usb_pkt_rx, true).await;
@@ -464,6 +519,7 @@ pub async fn start_server_runtime(
                     let hub = Arc::clone(&vr_hub);
                     let st = Arc::clone(&status);
                     let h_rx = haptic_tx.subscribe();
+                    let t_tx = tracking_cmd_tx.clone();
                     let t_rx = tracking_cmd_tx.subscribe();
                     let p_rx = pch_input_tx.subscribe();
                     let s_rx = stop_rx.clone();
@@ -481,6 +537,7 @@ pub async fn start_server_runtime(
                                     Some(s_rx),
                                 )
                                 .with_pch_input(p_rx)
+                                .with_tracking_cmd_tx(t_tx)
                                 .with_virtual_displays(vd);
                                 sess.run(rx, true).await;
                             }
@@ -515,6 +572,7 @@ pub async fn start_server_runtime(
                         let hub = Arc::clone(&vr_hub);
                         let st = Arc::clone(&status);
                         let h_rx = haptic_tx.subscribe();
+                        let t_tx = tracking_cmd_tx.clone();
                         let t_rx = tracking_cmd_tx.subscribe();
                         let p_rx = pch_input_tx.subscribe();
                         let s_rx = stop_rx.clone();
@@ -533,6 +591,7 @@ pub async fn start_server_runtime(
                                         Some(s_rx),
                                     )
                                     .with_pch_input(p_rx)
+                                    .with_tracking_cmd_tx(t_tx)
                                     .with_virtual_displays(vd);
                                     sess.run(rx, true).await;
                                 }

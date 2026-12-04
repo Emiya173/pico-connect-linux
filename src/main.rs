@@ -10,7 +10,7 @@ use pico_connect_linux::media::encoder::{CaptureSource, EncoderBackend};
 use pico_connect_linux::proto::ps_rpc::package_config::PackageType;
 use pico_connect_linux::proto::ps_rpc::video_codec_config::VideoCodecType;
 use pico_connect_linux::runtime::{RuntimeState, start_server_runtime};
-use pico_connect_linux::session::ServerConfig;
+use pico_connect_linux::session::{ServerConfig, default_device_name};
 use pico_connect_linux::vr::face_tracking::{FaceTrackingMode, VrcftOutputMode};
 use pico_connect_linux::vr::session::{VrFrameSource, VrTrackingHub};
 use pico_connect_linux::vr::steamvr_install::{
@@ -61,9 +61,9 @@ enum VrSourceArg {
     about = "Linux PICO Connect (v20.6.7) Desktop, SteamVR Direct-Mode & Face Tracking protocol server"
 )]
 struct Args {
-    /// Device name shown inside PICO Connect on the headset
-    #[arg(long, default_value = "Linux-PICO-Host")]
-    name: String,
+    /// Device name shown inside PICO Connect on the headset (defaults to `<hostname> (Linux)`)
+    #[arg(long)]
+    name: Option<String>,
 
     /// Advertised OS type ("Windows" unlocks BOTH Desktop & VR modes on PICO headsets)
     #[arg(long, default_value = "Windows")]
@@ -73,8 +73,8 @@ struct Args {
     #[arg(long, default_value_t = 56137)]
     port: u16,
 
-    /// Video codec
-    #[arg(long, value_enum, default_value_t = CodecArg::H264)]
+    /// Video codec (default H.265 / HEVC for sharp high-resolution VR & Desktop)
+    #[arg(long, value_enum, default_value_t = CodecArg::H265)]
     codec: CodecArg,
 
     /// Hardware/software encoder backend
@@ -97,12 +97,12 @@ struct Args {
     #[arg(long, default_value_t = 25_000)]
     desktop_bitrate: u32,
 
-    /// VR per-eye width (up to 8192)
-    #[arg(long, default_value_t = 2592)]
+    /// VR per-eye width (up to 8192; 3840 -> 1600 ET-AADT native 4K-class fovea sharpness)
+    #[arg(long, default_value_t = 3840)]
     vr_width: u32,
 
-    /// VR per-eye height (up to 8192)
-    #[arg(long, default_value_t = 2592)]
+    /// VR per-eye height (up to 8192; 3840 -> 1600 ET-AADT native 4K-class fovea sharpness)
+    #[arg(long, default_value_t = 3840)]
     vr_height: u32,
 
     /// VR target FPS (72 / 90 / 120)
@@ -110,7 +110,7 @@ struct Args {
     vr_fps: u32,
 
     /// VR total bitrate across both eyes in kbps (H.264 up to 1,000,000; H.265/AV1 up to 600,000)
-    #[arg(long, default_value_t = 150_000)]
+    #[arg(long, default_value_t = 200_000)]
     vr_bitrate: u32,
 
     /// Enable 10-bit HEVC encoding (effective when --codec h265)
@@ -125,8 +125,8 @@ struct Args {
     #[arg(long)]
     super_resolution: bool,
 
-    /// VR sharpening intensity (0..100, official default 75)
-    #[arg(long, default_value_t = 75)]
+    /// VR sharpening intensity (0..100, default 20 for clean detail without micro-shimmer)
+    #[arg(long, default_value_t = 20)]
     sharpen_rate: u32,
 
     /// Desktop sharpening intensity (0..100, official default 0)
@@ -266,7 +266,7 @@ async fn main() -> anyhow::Result<()> {
     let cfg = ServerConfig {
         service_id: format!("xre_{}", &Uuid::new_v4().to_string()[..8]),
         device_id: Uuid::new_v4().to_string(),
-        device_name: args.name,
+        device_name: args.name.unwrap_or_else(default_device_name),
         device_os_type: args.os_type,
         codec: match args.codec {
             CodecArg::H264 => VideoCodecType::KH264,
@@ -313,7 +313,7 @@ async fn main() -> anyhow::Result<()> {
         frame_buffer: !args.no_frame_buffer,
         performance_panel: args.performance_panel,
         pch_enabled: !args.no_pch,
-        sync_layout_to_os: false,
+        sync_layout_to_os: true,
         package_type: match args.package {
             PackageArg::DynamicExtension => PackageType::KDynamicExtension,
             PackageArg::Dynamic => PackageType::KDynamic,

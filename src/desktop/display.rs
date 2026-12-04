@@ -8,6 +8,7 @@
 //! Also provides `apply_os_display_layout` to synchronize HMD/GUI layout changes back to
 //! the Linux desktop compositor (`kscreen-doctor` on KDE Wayland, `xrandr` on X11).
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -16,6 +17,82 @@ use anyhow::{Context, Result};
 use tracing::info;
 
 use crate::proto::ps_rpc::pico_connect::{DisplayInfo, DisplayType, Resolution};
+
+/// Exact logical geometry of a physical monitor in the Wayland compositor coordinate space
+/// (matching KDE `kscreen-doctor -j` `pos` and `size / scale`).
+#[derive(Debug, Clone, Copy)]
+pub struct LogicalMonitorRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// Query KDE Plasma 6 logical monitor rectangles keyed by output `name` (e.g. `"HDMI-A-1"`, `"DP-4"`).
+/// Used to match `xdg-desktop-portal-kde` stream positions and to crop individual monitors
+/// out of a combined workspace ScreenCast stream.
+pub fn detect_kscreen_logical_rects() -> HashMap<String, LogicalMonitorRect> {
+    let mut rects = HashMap::new();
+    let Ok(output) = Command::new("kscreen-doctor").arg("-j").output() else {
+        return rects;
+    };
+    if !output.status.success() {
+        return rects;
+    }
+    let Ok(root) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+        return rects;
+    };
+    let Some(outputs) = root.get("outputs").and_then(|v| v.as_array()) else {
+        return rects;
+    };
+    for o in outputs {
+        let connected = o.get("connected").and_then(|v| v.as_bool()).unwrap_or(false);
+        let enabled = o.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+        if !connected || !enabled {
+            continue;
+        }
+        let Some(name) = o.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let x = o
+            .get("pos")
+            .and_then(|p| p.get("x"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0)
+            .round() as i32;
+        let y = o
+            .get("pos")
+            .and_then(|p| p.get("y"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0)
+            .round() as i32;
+        let phys_w = o
+            .get("size")
+            .and_then(|s| s.get("width"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1920.0);
+        let phys_h = o
+            .get("size")
+            .and_then(|s| s.get("height"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1080.0);
+        let scale = o
+            .get("scale")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0)
+            .max(0.25);
+        rects.insert(
+            name.to_string(),
+            LogicalMonitorRect {
+                x,
+                y,
+                width: (phys_w / scale).round().max(1.0) as i32,
+                height: (phys_h / scale).round().max(1.0) as i32,
+            },
+        );
+    }
+    rects
+}
 
 pub fn detect_displays() -> Vec<DisplayInfo> {
     if let Some(displays) = detect_via_kscreen() {
@@ -41,40 +118,71 @@ pub fn detect_displays() -> Vec<DisplayInfo> {
 pub fn apply_os_display_layout(displays: &[DisplayInfo]) -> Result<String> {
     let physical: Vec<&DisplayInfo> = displays
         .iter()
-        .filter(|d| !d.display_id.starts_with("virtual-") && d.connected)
+        .filter(|d| d.display_type != DisplayType::KDisplayTypePicoVirtual as i32 && d.connected)
         .collect();
     if physical.is_empty() {
         return Ok("No physical displays available to apply layout".to_string());
     }
 
     // Try KDE Plasma 6 `kscreen-doctor` first
-    if Command::new("kscreen-doctor").arg("--version").output().is_ok() {
-        let mut args: Vec<String> = Vec::new();
-        for d in &physical {
-            let output_name = d
-                .display_id
-                .strip_prefix("kscreen-")
-                .or_else(|| d.display_id.strip_prefix("x11-"))
-                .unwrap_or(&d.display_name);
-            args.push(format!(
-                "output.{output_name}.position.{},{}",
-                d.origin_x.round() as i32,
-                d.origin_y.round() as i32
-            ));
-        }
-        let out = Command::new("kscreen-doctor")
-            .args(&args)
-            .output()
-            .context("running kscreen-doctor")?;
-        if out.status.success() {
-            info!(args = ?args, "applied display layout via kscreen-doctor");
-            return Ok(format!(
-                "Synced {} display(s) via kscreen-doctor",
-                physical.len()
-            ));
-        } else {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(anyhow::anyhow!("kscreen-doctor failed: {err}"));
+    if let Ok(json_out) = Command::new("kscreen-doctor").arg("-j").output() {
+        if json_out.status.success() {
+            // Read current per-output scale factors so physical `origin_x/y` converts cleanly
+            // back to KDE's logical coordinate space (normalized so min_x == 0, min_y == 0).
+            let mut ref_scale = 1.0_f64;
+            if let Ok(root) = serde_json::from_slice::<serde_json::Value>(&json_out.stdout) {
+                if let Some(outputs) = root.get("outputs").and_then(|v| v.as_array()) {
+                    let main_name = physical
+                        .iter()
+                        .find(|d| d.main_display)
+                        .map(|d| d.display_name.as_str());
+                    for o in outputs {
+                        if o.get("name").and_then(|v| v.as_str()) == main_name {
+                            if let Some(s) = o.get("scale").and_then(|v| v.as_f64()) {
+                                ref_scale = s.max(0.25);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            let logical_positions: Vec<(&str, i32, i32)> = physical
+                .iter()
+                .map(|d| {
+                    let output_name = d
+                        .display_id
+                        .strip_prefix("kscreen-")
+                        .or_else(|| d.display_id.strip_prefix("x11-"))
+                        .unwrap_or(&d.display_name);
+                    let lx = (d.origin_x as f64 / ref_scale).round() as i32;
+                    let ly = (d.origin_y as f64 / ref_scale).round() as i32;
+                    (output_name, lx, ly)
+                })
+                .collect();
+            let min_x = logical_positions.iter().map(|(_, x, _)| *x).min().unwrap_or(0);
+            let min_y = logical_positions.iter().map(|(_, _, y)| *y).min().unwrap_or(0);
+            let mut args: Vec<String> = Vec::new();
+            for (output_name, lx, ly) in logical_positions {
+                args.push(format!(
+                    "output.{output_name}.position.{},{}",
+                    lx - min_x,
+                    ly - min_y
+                ));
+            }
+            let out = Command::new("kscreen-doctor")
+                .args(&args)
+                .output()
+                .context("running kscreen-doctor")?;
+            if out.status.success() {
+                info!(args = ?args, "applied display layout via kscreen-doctor");
+                return Ok(format!(
+                    "Synced {} display(s) via kscreen-doctor",
+                    physical.len()
+                ));
+            } else {
+                let err = String::from_utf8_lossy(&out.stderr);
+                return Err(anyhow::anyhow!("kscreen-doctor failed: {err}"));
+            }
         }
     }
 
@@ -122,12 +230,18 @@ fn detect_via_kscreen() -> Option<Vec<DisplayInfo>> {
     let outputs = root.get("outputs")?.as_array()?;
 
     let mut out = Vec::new();
-    for o in outputs {
+    let mut output_scales: Vec<f64> = Vec::new();
+    let mut has_primary = false;
+    for (idx, o) in outputs.iter().enumerate() {
         let connected = o.get("connected").and_then(|v| v.as_bool()).unwrap_or(false);
         let enabled = o.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
         if !connected || !enabled {
             continue;
         }
+        let numeric_id = o
+            .get("id")
+            .and_then(|v| v.as_u64())
+            .unwrap_or((idx + 1) as u64);
         let name = o.get("name").and_then(|v| v.as_str())?.to_string();
         let pos_x = o
             .get("pos")
@@ -149,7 +263,11 @@ fn detect_via_kscreen() -> Option<Vec<DisplayInfo>> {
             .and_then(|s| s.get("height"))
             .and_then(|v| v.as_f64())
             .unwrap_or(1080.0) as f32;
-        let scale = o.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0);
+        let scale = o
+            .get("scale")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0)
+            .max(0.25);
         let priority = o.get("priority").and_then(|v| v.as_i64()).unwrap_or(99);
         let cur_mode_id = o.get("currentModeId").and_then(|v| v.as_str()).unwrap_or("");
 
@@ -165,12 +283,20 @@ fn detect_via_kscreen() -> Option<Vec<DisplayInfo>> {
             }
         }
 
+        let is_primary = priority == 1 && !has_primary;
+        if is_primary {
+            has_primary = true;
+        }
+
+        output_scales.push(scale);
         out.push(DisplayInfo {
-            display_id: format!("kscreen-{name}"),
+            // Official PICO Connect requires numeric string IDs (e.g. "1", "2") because HMD
+            // parses `display_id` as an integer (`cursor_screen_object_id: uint64`).
+            display_id: numeric_id.to_string(),
             display_type: DisplayType::KDisplayTypePhysical as i32,
             display_name: name,
             refresh_rate_khz: (refresh_hz * 1000.0).round() as i32,
-            main_display: priority == 1 || out.is_empty(),
+            main_display: is_primary,
             connected: true,
             capturable: Some(true),
             origin_x: pos_x,
@@ -178,18 +304,50 @@ fn detect_via_kscreen() -> Option<Vec<DisplayInfo>> {
             current_resolution: Some(Resolution {
                 width,
                 height,
-                scale,
+                // PICO headset multiplies `width/height * scale` to compute `capture_resolution`
+                // and display footprint! Since `width/height` are already physical pixels
+                // (matching Windows `DEVMODE`), advertise `scale = 1.0` so 4K is not doubled to 8K.
+                scale: 1.0,
             }),
             resolution_list: standard_resolutions(width, height),
             rotation_clockwise_degree: 0,
         });
     }
+    if !has_primary {
+        if let Some(first) = out.first_mut() {
+            first.main_display = true;
+        }
+    }
+
+    // KDE `kscreen-doctor -j` reports `pos` in LOGICAL pixels (divided by `scale`) while `size`
+    // is in PHYSICAL pixels. Official PICO Connect (Windows `DEVMODE.dmPosition`) expects
+    // non-overlapping PHYSICAL pixel coordinates anchored with `main_display` at `(0, 0)`.
+    if let Some((main_idx, main)) = out.iter().enumerate().find(|(_, d)| d.main_display) {
+        let ref_x = main.origin_x as f64;
+        let ref_y = main.origin_y as f64;
+        let ref_scale = output_scales.get(main_idx).copied().unwrap_or(1.0);
+        for d in &mut out {
+            d.origin_x = (((d.origin_x as f64) - ref_x) * ref_scale).round() as f32;
+            d.origin_y = (((d.origin_y as f64) - ref_y) * ref_scale).round() as f32;
+        }
+    }
+
+    // Order left-to-right (ascending origin_x, then origin_y) and assign sequential numeric IDs
+    out.sort_by(|a, b| {
+        a.origin_x
+            .total_cmp(&b.origin_x)
+            .then_with(|| a.origin_y.total_cmp(&b.origin_y))
+    });
+    for (idx, d) in out.iter_mut().enumerate() {
+        d.display_id = (idx + 1).to_string();
+    }
+
     Some(out)
 }
 
 fn default_display() -> DisplayInfo {
     DisplayInfo {
-        display_id: "display-0".to_string(),
+        display_id: "1".to_string(),
         display_type: DisplayType::KDisplayTypePhysical as i32,
         display_name: "Linux Primary Display".to_string(),
         refresh_rate_khz: 60_000,
@@ -272,7 +430,7 @@ fn detect_via_drm() -> Option<Vec<DisplayInfo>> {
 
         let idx = out.len();
         out.push(DisplayInfo {
-            display_id: format!("drm-{name}"),
+            display_id: (idx + 1).to_string(),
             display_type: DisplayType::KDisplayTypePhysical as i32,
             display_name: format!("Monitor {} ({})", idx + 1, name),
             refresh_rate_khz: 60_000,
@@ -327,8 +485,9 @@ fn detect_via_xrandr() -> Option<Vec<DisplayInfo>> {
                     }
                 }
             }
+            let idx = out.len();
             out.push(DisplayInfo {
-                display_id: format!("x11-{name}"),
+                display_id: (idx + 1).to_string(),
                 display_type: DisplayType::KDisplayTypePhysical as i32,
                 display_name: name,
                 refresh_rate_khz: 60_000,
@@ -346,6 +505,14 @@ fn detect_via_xrandr() -> Option<Vec<DisplayInfo>> {
                 rotation_clockwise_degree: 0,
             });
         }
+    }
+    out.sort_by(|a, b| {
+        a.origin_x
+            .total_cmp(&b.origin_x)
+            .then_with(|| a.origin_y.total_cmp(&b.origin_y))
+    });
+    for (idx, d) in out.iter_mut().enumerate() {
+        d.display_id = (idx + 1).to_string();
     }
     Some(out)
 }

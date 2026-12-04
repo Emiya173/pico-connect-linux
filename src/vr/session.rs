@@ -9,21 +9,21 @@
 use std::net::SocketAddr;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use serde::Serialize;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tracing::{debug, info, trace, warn};
 
 use crate::media::dynamic_packet::{
     DynamicExtension, PicoDynamicHeader, PoseHeader, serialize_dynamic_extension_packet,
 };
-use crate::media::encoder::{VideoEncoderConfig, spawn_raw_rgb_encoder};
+use crate::media::encoder::{VideoEncoderConfig, spawn_raw_frame_encoder};
 use crate::proto::ps_rpc::package_config::PackageType;
 use crate::proto::ps_rpc::{
     ControllerButtonEvent, ControllerStateEvent, DeviceBatteryVolumesEvent, DevicePose,
@@ -35,7 +35,9 @@ use crate::vr::face_tracking::{
     EyeTrackingSnapshot, FaceTrackingSnapshot, OscFaceForwarder, VrcftOutputMode,
     spawn_vrcft_oscquery_service,
 };
-use crate::vr::steamvr_bridge::SteamVrShmReader;
+use crate::vr::steamvr_bridge::{
+    ENCODED_MAGIC, EncodedEyePacketHeader, SteamVrShmReader, encoded_socket_path,
+};
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -323,11 +325,30 @@ impl HandSnapshot {
             self.pinch_ring = sanitize_unit01(aim.pinch_strength_ring);
             self.pinch_little = sanitize_unit01(aim.pinch_strength_little);
             self.click_strength = sanitize_unit01(aim.click_strength);
+            // OpenXR XR_FB_hand_tracking_aim status bitmask:
+            // 0x04=INDEX_PINCHING, 0x08=MIDDLE_PINCHING, 0x10=RING_PINCHING,
+            // 0x20=LITTLE_PINCHING, 0x100=MENU_PRESSED.
+            if (aim.status & 0x04) != 0 {
+                self.pinch_index = 1.0;
+                self.click_strength = 1.0;
+            }
+            if (aim.status & 0x08) != 0 {
+                self.pinch_middle = 1.0;
+            }
+            if (aim.status & 0x10) != 0 {
+                self.pinch_ring = 1.0;
+            }
+            if (aim.status & 0x20) != 0 {
+                self.pinch_little = 1.0;
+            }
+            // OpenXR XR_FB_hand_tracking_aim: bit 0 = COMPUTED, bit 1 = VALID (0x2).
+            // Require VALID bit (0x2) so unvalidated/noisy computed rays never cause pointer jumps!
             if let Some(p) = &aim.aim_pose {
                 if let Some(v) = &p.position {
                     let apos = [sanitize_finite(v.x), sanitize_finite(v.y), sanitize_finite(v.z)];
                     let non_zero = apos[0].abs() + apos[1].abs() + apos[2].abs() > 1e-6;
-                    let valid = (aim.status & 0x3) != 0 || (aim.status == 0 && non_zero);
+                    let valid = ((aim.status & 0x2) != 0 && non_zero)
+                        || (aim.status == 0 && non_zero);
                     if valid {
                         self.aim_pos = apos;
                         self.aim_rot = p
@@ -343,7 +364,7 @@ impl HandSnapshot {
 
         if let Some(inter) = &h.interaction_state {
             if let Some(pinch) = &inter.pinch {
-                if pinch.active {
+                if pinch.active || pinch.value > 0.01 {
                     self.pinch_index = self.pinch_index.max(sanitize_unit01(pinch.value));
                 }
                 if !self.aim_valid && pinch.pose_valid {
@@ -361,7 +382,7 @@ impl HandSnapshot {
                 }
             }
             if let Some(aim_act) = &inter.aim_activate {
-                if aim_act.active {
+                if aim_act.active || aim_act.value > 0.01 {
                     self.click_strength = self.click_strength.max(sanitize_unit01(aim_act.value));
                 }
                 if !self.aim_valid && aim_act.pose_valid {
@@ -379,12 +400,53 @@ impl HandSnapshot {
                 }
             }
             if let Some(grasp) = &inter.grasp {
-                if grasp.active {
+                if grasp.active || grasp.value > 0.01 {
                     self.grasp_value = sanitize_unit01(grasp.value);
                 }
             }
             if let Some(poke) = &inter.poke {
                 self.poke_active = poke.active && poke.value > 0.5;
+            }
+        }
+
+        // Geometric 3D thumb-tip (joint 5) to fingertip pinch fusion:
+        // guarantees reliable pinch/click on PICO runtimes where aim_state/interaction_state
+        // scalars stay 0 or lag behind physical finger contact!
+        if self.joints[5].valid {
+            let thumb = self.joints[5].pos;
+            let tip_pinch = |tip_idx: usize| -> f32 {
+                if !self.joints[tip_idx].valid {
+                    return 0.0;
+                }
+                let tip = self.joints[tip_idx].pos;
+                let dx = tip[0] - thumb[0];
+                let dy = tip[1] - thumb[1];
+                let dz = tip[2] - thumb[2];
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                // 4.2 cm -> 0.0 (open), 1.8 cm -> 1.0 (pinched)
+                ((0.042 - dist) / (0.042 - 0.018)).clamp(0.0, 1.0)
+            };
+            let g_idx = tip_pinch(10);
+            let g_mid = tip_pinch(15);
+            let g_rng = tip_pinch(20);
+            let g_pnk = tip_pinch(25);
+            self.pinch_index = self.pinch_index.max(g_idx);
+            self.pinch_middle = self.pinch_middle.max(g_mid);
+            self.pinch_ring = self.pinch_ring.max(g_rng);
+            self.pinch_little = self.pinch_little.max(g_pnk);
+            // Also derive fist grasp from middle/ring/little tips close to palm (joint 0)
+            if self.joints[0].valid && self.joints[15].valid && self.joints[20].valid {
+                let palm = self.joints[0].pos;
+                let d_palm = |idx: usize| -> f32 {
+                    let p = self.joints[idx].pos;
+                    let dx = p[0] - palm[0];
+                    let dy = p[1] - palm[1];
+                    let dz = p[2] - palm[2];
+                    (dx * dx + dy * dy + dz * dz).sqrt()
+                };
+                let avg_d = 0.5 * (d_palm(15) + d_palm(20));
+                let g_grasp = ((0.095 - avg_d) / (0.095 - 0.055)).clamp(0.0, 1.0);
+                self.grasp_value = self.grasp_value.max(g_grasp);
             }
         }
     }
@@ -405,6 +467,9 @@ pub struct VrTrackingState {
     pub render_eye_height: u32,
     pub dp_mode: u32,
     pub dp_rotation: u32,
+    pub enc_codec: u32,
+    pub enc_bitrate_kbps: u32,
+    pub enc_force_idr_seq: u32,
     pub hmd_battery_percent: i32,
     pub clock_offset_us: i64,
     pub face: FaceTrackingSnapshot,
@@ -427,23 +492,26 @@ impl Default for VrTrackingState {
             left_controller: ControllerSnapshot::default(),
             right_controller: ControllerSnapshot::default(),
             left_fov: FovSnapshot {
-                left: -0.89,
-                right: 0.89,
-                up: 0.89,
-                down: -0.89,
+                left: -0.9162734,
+                right: 0.7417405,
+                up: 0.7523713,
+                down: -0.7523713,
             },
             right_fov: FovSnapshot {
-                left: -0.89,
-                right: 0.89,
-                up: 0.89,
-                down: -0.89,
+                left: -0.7417405,
+                right: 0.9162734,
+                up: 0.7523713,
+                down: -0.7523713,
             },
             ipd: 0.064,
             refresh_rate: 90.0,
-            render_eye_width: 2592,
-            render_eye_height: 2592,
+            render_eye_width: 3840,
+            render_eye_height: 3840,
             dp_mode: 0,
             dp_rotation: 0,
+            enc_codec: 0,
+            enc_bitrate_kbps: 75_000,
+            enc_force_idr_seq: 0,
             hmd_battery_percent: 100,
             clock_offset_us: 0,
             face: FaceTrackingSnapshot::default(),
@@ -461,6 +529,7 @@ pub struct VrTrackingHub {
     ipc_tx: broadcast::Sender<String>,
     osc_tx: mpsc::Sender<()>,
     osc_stop_tx: watch::Sender<bool>,
+    bridge_notify: Arc<Notify>,
     osc_enabled: AtomicBool,
     osc_target: RwLock<SocketAddr>,
     vrcft_mode: RwLock<VrcftOutputMode>,
@@ -485,6 +554,7 @@ impl VrTrackingHub {
             ipc_tx,
             osc_tx,
             osc_stop_tx,
+            bridge_notify: Arc::new(Notify::new()),
             osc_enabled: AtomicBool::new(true),
             osc_target: RwLock::new(default_osc),
             vrcft_mode: RwLock::new(VrcftOutputMode::VrcftStandalone),
@@ -533,20 +603,48 @@ impl VrTrackingHub {
         let _ = self.osc_stop_tx.send(true);
     }
 
+    pub fn bridge_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.bridge_notify)
+    }
+
     pub fn set_refresh_rate(&self, fps: f32) {
         self.state.write().unwrap().refresh_rate = fps.clamp(30.0, 144.0);
+        self.bridge_notify.notify_one();
     }
 
     pub fn set_render_resolution(&self, eye_width: u32, eye_height: u32) {
         let mut st = self.state.write().unwrap();
         st.render_eye_width = eye_width.clamp(320, 8192) & !1;
         st.render_eye_height = eye_height.clamp(320, 8192) & !1;
+        drop(st);
+        self.bridge_notify.notify_one();
     }
 
     pub fn set_dp_mode(&self, dp_mode: u32, dp_rotation: u32) {
         let mut st = self.state.write().unwrap();
         st.dp_mode = dp_mode.min(3);
         st.dp_rotation = dp_rotation.min(3);
+        drop(st);
+        self.bridge_notify.notify_one();
+    }
+
+    /// Configure zero-copy in-driver NVENC encoder (`codec`: 0=off/SHM, 1=H264, 2=H265, 3=AV1).
+    pub fn set_stream_encoder(&self, codec: u32, per_eye_bitrate_kbps: u32) {
+        let mut st = self.state.write().unwrap();
+        st.enc_codec = codec;
+        if per_eye_bitrate_kbps >= 2_000 {
+            st.enc_bitrate_kbps = per_eye_bitrate_kbps;
+        }
+        drop(st);
+        self.bridge_notify.notify_one();
+    }
+
+    /// Request an immediate zero-restart IDR keyframe from `driver_pico_linux.so` NVENC.
+    pub fn request_vr_keyframe(&self) {
+        let mut st = self.state.write().unwrap();
+        st.enc_force_idr_seq = st.enc_force_idr_seq.wrapping_add(1).max(1);
+        drop(st);
+        self.bridge_notify.notify_one();
     }
 
     pub fn set_osc_config(&self, enabled: bool, target: SocketAddr) {
@@ -580,6 +678,11 @@ impl VrTrackingHub {
     pub fn on_device_pose(&self, ev: &DevicePoseEvent) {
         {
             let mut st = self.state.write().unwrap();
+            // HMD `NotifyUpdateDevicePose` packs both `KDeviceTypeHead` (primary predicted
+            // head pose) and `KDeviceTypeHeadBackup` (secondary backup prediction timestamp)
+            // in the same `pose_arr`. Never let `HeadBackup` overwrite primary `Head`!
+            let mut saw_primary_head = false;
+            let mut backup_head: Option<PoseSnapshot> = None;
             for p in &ev.pose_arr {
                 let dev = DeviceType::try_from(p.device_type).unwrap_or(DeviceType::KDeviceTypeUndef);
                 let side = p
@@ -587,9 +690,13 @@ impl VrTrackingHub {
                     .and_then(|s| SideType::try_from(s).ok())
                     .unwrap_or(SideType::KSideUndef);
                 match (dev, side) {
-                    (DeviceType::KDeviceTypeHead, _) | (DeviceType::KDeviceTypeHeadBackup, _) => {
+                    (DeviceType::KDeviceTypeHead, _) => {
                         st.hmd = PoseSnapshot::from(p);
+                        saw_primary_head = true;
                         trace!(pos = ?st.hmd.position, rot = ?st.hmd.orientation, "HMD 6DoF pose");
+                    }
+                    (DeviceType::KDeviceTypeHeadBackup, _) => {
+                        backup_head = Some(PoseSnapshot::from(p));
                     }
                     (DeviceType::KDeviceTypeHandController, SideType::KSideLeft) => {
                         st.left_controller_pose = PoseSnapshot::from(p);
@@ -606,7 +713,13 @@ impl VrTrackingHub {
                     _ => {}
                 }
             }
+            if !saw_primary_head {
+                if let Some(bh) = backup_head {
+                    st.hmd = bh;
+                }
+            }
         }
+        self.bridge_notify.notify_one();
         self.broadcast_ipc();
     }
 
@@ -636,6 +749,7 @@ impl VrTrackingHub {
                 pose.last_updated = None;
             }
         }
+        self.bridge_notify.notify_one();
         self.broadcast_ipc();
     }
 
@@ -666,6 +780,7 @@ impl VrTrackingHub {
                 }
             }
         }
+        self.bridge_notify.notify_one();
         self.broadcast_ipc();
     }
 
@@ -689,11 +804,14 @@ impl VrTrackingHub {
             }
         }
         info!(left = ?st.left_fov, right = ?st.right_fov, "HMD FOV updated");
+        drop(st);
+        self.bridge_notify.notify_one();
     }
 
     pub fn on_ipd_changed(&self, ev: &IpdChangedEvent) {
         self.state.write().unwrap().ipd = ev.ipd;
         info!(ipd_mm = ev.ipd * 1000.0, "HMD IPD updated");
+        self.bridge_notify.notify_one();
     }
 
     pub fn on_battery_volumes(&self, ev: &DeviceBatteryVolumesEvent) {
@@ -708,7 +826,15 @@ impl VrTrackingHub {
     pub fn on_face_tracking(&self, ev: &FacialSimulationDataEvent) {
         {
             let mut st = self.state.write().unwrap();
+            let was_active = st.face.active;
             st.face.update_from_proto(ev);
+            if !was_active && st.face.active {
+                info!(
+                    upper_valid = st.face.upper_valid,
+                    lower_valid = st.face.lower_valid,
+                    "first HMD FacialSimulationDataEvent active"
+                );
+            }
         }
         let _ = self.osc_tx.try_send(());
         self.broadcast_ipc();
@@ -717,7 +843,15 @@ impl VrTrackingHub {
     pub fn on_eye_tracking(&self, ev: &EyeTrackingDataEvent) {
         {
             let mut st = self.state.write().unwrap();
+            let was_active = st.eye.active;
             st.eye.update_from_proto(ev);
+            if !was_active && st.eye.active {
+                info!(
+                    left_gaze = ?st.eye.left_gaze_2d,
+                    right_gaze = ?st.eye.right_gaze_2d,
+                    "first HMD EyeTrackingDataEvent active"
+                );
+            }
         }
         let _ = self.osc_tx.try_send(());
         self.broadcast_ipc();
@@ -726,6 +860,7 @@ impl VrTrackingHub {
     pub fn on_hand_tracking(&self, ev: &HandJointLocationsEvent) {
         {
             let mut st = self.state.write().unwrap();
+            let was_active = st.hand_tracking_active;
             for hand in &ev.hand_joints {
                 match SideType::try_from(hand.side_type).ok() {
                     Some(SideType::KSideLeft) => st.left_hand.update_from_proto(hand),
@@ -734,7 +869,25 @@ impl VrTrackingHub {
                 }
             }
             st.hand_tracking_active = st.left_hand.active || st.right_hand.active;
+            if !was_active && st.hand_tracking_active {
+                info!(
+                    left_active = st.left_hand.active,
+                    left_joints = st.left_hand.valid_joint_count(),
+                    left_aim = st.left_hand.aim_valid,
+                    left_wrist = ?st.left_hand.joints[1].pos,
+                    left_aim_pos = ?st.left_hand.aim_pos,
+                    left_ctrl_active = st.left_controller_pose.active,
+                    right_active = st.right_hand.active,
+                    right_joints = st.right_hand.valid_joint_count(),
+                    right_aim = st.right_hand.aim_valid,
+                    right_wrist = ?st.right_hand.joints[1].pos,
+                    right_aim_pos = ?st.right_hand.aim_pos,
+                    right_ctrl_active = st.right_controller_pose.active,
+                    "first HMD HandJointLocationsEvent active"
+                );
+            }
         }
+        self.bridge_notify.notify_one();
         self.broadcast_ipc();
     }
 
@@ -847,180 +1000,519 @@ impl VrTrackingHub {
 }
 
 /// Exact render/capture-time pose metadata paired 1:1 with each raw frame sent into the encoder,
-/// ensuring accurate HMD Asynchronous TimeWarp (ATW) without pose drift across encode latency!
+/// ensuring accurate HMD Asynchronous TimeWarp (ATW) and exact left/right `frame_index` pairing!
 #[derive(Clone, Copy)]
 struct FramePoseMeta {
+    frame_index: u32,
     pose: PoseHeader,
     pose_ts: i64,
     capture_ns: i64,
     gaze: [f32; 2],
 }
 
-/// Spawn synchronized dual-eye VR streaming (`left_eye` + `right_eye`) fed by SteamVR's
-/// Direct Mode / Vulkan Capture SHM (`vr-frames.shm`) with automatic 6DoF test-scene fallback!
+/// Spawn synchronized dual-eye VR streaming (`left_eye` + `right_eye`):
+/// - Primary path: zero-copy Vulkan->CUDA->NVENC inside `driver_pico_linux.so` streaming compressed
+///   bitstreams + exact render-time pose directly over `vr-encoded.sock` (ZERO FFmpeg, ZERO CPU copy!).
+/// - Automatic fallback: if no direct NVENC frames arrive within 2s (e.g. AMD/Intel GPU or `TestScene`),
+///   transparently starts the legacy `vr-frames.shm` + VAAPI/SW fallback pipeline.
 pub fn spawn_vr_stereo_streamer(
-    left_channel: u8,
-    right_channel: u8,
+    left_channel: Arc<AtomicU8>,
+    right_channel: Arc<AtomicU8>,
     package_type: PackageType,
     frame_source: VrFrameSource,
     mut per_eye_cfg: VideoEncoderConfig,
     hub: Arc<VrTrackingHub>,
     sender: PeerSender,
-    left_kf_rx: mpsc::Receiver<()>,
-    right_kf_rx: mpsc::Receiver<()>,
+    mut left_kf_rx: mpsc::Receiver<()>,
+    mut right_kf_rx: mpsc::Receiver<()>,
     stop_rx: watch::Receiver<bool>,
 ) {
     per_eye_cfg.width = per_eye_cfg.width.clamp(320, 8192) & !1;
     per_eye_cfg.height = per_eye_cfg.height.clamp(320, 8192) & !1;
     per_eye_cfg.fps = per_eye_cfg.fps.clamp(30, 144);
 
-    let (left_raw_tx, left_raw_rx) = mpsc::channel::<(Vec<u8>, FramePoseMeta)>(3);
-    let (right_raw_tx, right_raw_rx) = mpsc::channel::<(Vec<u8>, FramePoseMeta)>(3);
+    let direct_active = Arc::new(AtomicBool::new(false));
+    let (fb_stop_tx, fb_stop_rx) = watch::channel(false);
+    let (fb_lkf_tx, fb_lkf_rx) = mpsc::channel::<()>(8);
+    let (fb_rkf_tx, fb_rkf_rx) = mpsc::channel::<()>(8);
 
-    // Spawn dedicated NVENC/VAAPI/SW encoder + packetizer for each eye
-    spawn_eye_encode_and_send(
-        "left_eye",
-        true,
-        left_channel,
-        package_type,
-        per_eye_cfg.clone(),
-        Arc::clone(&hub),
-        sender.clone(),
-        left_raw_rx,
-        left_kf_rx,
-        stop_rx.clone(),
-    );
-    spawn_eye_encode_and_send(
-        "right_eye",
-        false,
-        right_channel,
-        package_type,
-        per_eye_cfg.clone(),
-        Arc::clone(&hub),
-        sender,
-        right_raw_rx,
-        right_kf_rx,
-        stop_rx.clone(),
-    );
-
-    // Run CPU-heavy SHM pixel scaling / 6DoF test-scene rendering on a dedicated OS thread
-    // so Tokio async network & RPC workers are never starved!
-    let w = per_eye_cfg.width as usize;
-    let h = per_eye_cfg.height as usize;
-    let fps = per_eye_cfg.fps.max(1);
-    let stop_prod = stop_rx;
-
-    let _ = std::thread::Builder::new()
-        .name("pico-vr-capture".into())
-        .spawn(move || {
-            let mut shm_reader = if frame_source != VrFrameSource::TestScene {
-                match SteamVrShmReader::open_or_create() {
-                    Ok(r) => Some(r),
-                    Err(e) => {
-                        warn!("failed to open SteamVR SHM frame buffer ({e}); falling back to test scene");
-                        None
+    // Forward keyframe requests to BOTH direct in-driver NVENC (zero-restart IDR) AND fallback encoders
+    {
+        let hub_kf = Arc::clone(&hub);
+        let mut stop_kf = stop_rx.clone();
+        let fb_stop_tx_c = fb_stop_tx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    res = stop_kf.changed() => {
+                        if res.is_err() || *stop_kf.borrow() {
+                            let _ = fb_stop_tx_c.send(true);
+                            break;
+                        }
                     }
-                }
-            } else {
-                None
-            };
-
-            let frame_interval = Duration::from_nanos(1_000_000_000 / fps as u64);
-            let mut next_tick = Instant::now();
-            let mut frame_no: u32 = 0;
-            let mut last_shm_frame_at = Instant::now() - Duration::from_secs(10);
-
-            while !*stop_prod.borrow() {
-                if left_raw_tx.is_closed() && right_raw_tx.is_closed() {
-                    break;
-                }
-
-                let snap = hub.snapshot();
-                let capture_ns = now_ns();
-                let pose_hdr = PoseHeader {
-                    orientation: snap.hmd.orientation,
-                    position: snap.hmd.position,
-                };
-                let pose_ts = if snap.hmd.timestamp_ns > 0 {
-                    snap.hmd.timestamp_ns
-                } else {
-                    capture_ns
-                };
-
-                let mut pushed_real = false;
-                if let Some(reader) = shm_reader.as_mut() {
-                    if let Some((left_rgb, right_rgb, shm_ts)) = reader.try_read_stereo_rgb(w, h) {
-                        let meta_ts = if shm_ts > 0 { shm_ts } else { capture_ns };
-                        let _ = left_raw_tx.try_send((
-                            left_rgb,
-                            FramePoseMeta {
-                                pose: pose_hdr,
-                                pose_ts,
-                                capture_ns: meta_ts,
-                                gaze: snap.eye.left_gaze_2d,
-                            },
-                        ));
-                        let _ = right_raw_tx.try_send((
-                            right_rgb,
-                            FramePoseMeta {
-                                pose: pose_hdr,
-                                pose_ts,
-                                capture_ns: meta_ts,
-                                gaze: snap.eye.right_gaze_2d,
-                            },
-                        ));
-                        hub.steamvr_frames_captured.fetch_add(1, Ordering::Relaxed);
-                        last_shm_frame_at = Instant::now();
-                        pushed_real = true;
+                    msg = left_kf_rx.recv() => {
+                        if msg.is_none() {
+                            break;
+                        }
+                        hub_kf.request_vr_keyframe();
+                        let _ = fb_lkf_tx.try_send(());
                     }
-                }
-
-                if !pushed_real
-                    && frame_source != VrFrameSource::SteamVrOnly
-                    && last_shm_frame_at.elapsed() > Duration::from_millis(500)
-                {
-                    let left_rgb =
-                        render_vr_horizon_frame(w, h, &snap.hmd.orientation, -0.5, frame_no);
-                    let right_rgb =
-                        render_vr_horizon_frame(w, h, &snap.hmd.orientation, 0.5, frame_no);
-                    let _ = left_raw_tx.try_send((
-                        left_rgb,
-                        FramePoseMeta {
-                            pose: pose_hdr,
-                            pose_ts,
-                            capture_ns,
-                            gaze: snap.eye.left_gaze_2d,
-                        },
-                    ));
-                    let _ = right_raw_tx.try_send((
-                        right_rgb,
-                        FramePoseMeta {
-                            pose: pose_hdr,
-                            pose_ts,
-                            capture_ns,
-                            gaze: snap.eye.right_gaze_2d,
-                        },
-                    ));
-                }
-
-                frame_no = frame_no.wrapping_add(1);
-                next_tick += frame_interval;
-                let now = Instant::now();
-                if next_tick > now {
-                    std::thread::sleep(next_tick - now);
-                } else {
-                    next_tick = now;
+                    msg = right_kf_rx.recv() => {
+                        if msg.is_none() {
+                            break;
+                        }
+                        hub_kf.request_vr_keyframe();
+                        let _ = fb_rkf_tx.try_send(());
+                    }
                 }
             }
-            debug!("VR stereo frame producer thread exited");
         });
+    }
+
+    // Primary zero-copy receiver: reads directly-encoded NVENC eye frames from `vr-encoded.sock`
+    if frame_source != VrFrameSource::TestScene {
+        let lch = Arc::clone(&left_channel);
+        let rch = Arc::clone(&right_channel);
+        let hub_c = Arc::clone(&hub);
+        let sender_c = sender.clone();
+        let direct_c = Arc::clone(&direct_active);
+        let fb_stop_tx_c = fb_stop_tx.clone();
+        let mut stop_enc = stop_rx.clone();
+
+        tokio::spawn(async move {
+            let sock_path = encoded_socket_path();
+            let _ = std::fs::remove_file(&sock_path);
+            let listener = match UnixListener::bind(&sock_path) {
+                Ok(l) => l,
+                Err(e) => {
+                    warn!(path = %sock_path.display(), "failed to bind vr-encoded.sock ({e}); will use SHM fallback");
+                    return;
+                }
+            };
+            let bound_id = std::fs::metadata(&sock_path).ok().map(|m| (m.dev(), m.ino()));
+            info!(path = %sock_path.display(), "zero-copy VR encoded stream socket listening");
+
+            let mut logged_first_l = false;
+            let mut logged_first_r = false;
+            let mut stat_frames_l: u64 = 0;
+            let mut stat_bytes_l: u64 = 0;
+            let mut last_stat_at = Instant::now();
+
+            loop {
+                tokio::select! {
+                    res = stop_enc.changed() => {
+                        if res.is_err() || *stop_enc.borrow() {
+                            break;
+                        }
+                    }
+                    accept_res = listener.accept() => {
+                        let Ok((mut stream, _)) = accept_res else {
+                            break;
+                        };
+                        info!("driver_pico_linux.so connected to vr-encoded.sock (zero-copy NVENC active!)");
+                        hub_c.request_vr_keyframe();
+                        let mut hdr_buf = [0u8; std::mem::size_of::<EncodedEyePacketHeader>()];
+                        let mut payload_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+
+                        loop {
+                            let read_hdr = tokio::select! {
+                                res = stop_enc.changed() => {
+                                    if res.is_err() || *stop_enc.borrow() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                r = stream.read_exact(&mut hdr_buf) => r,
+                            };
+                            if read_hdr.is_err() {
+                                break;
+                            }
+                            let hdr: EncodedEyePacketHeader =
+                                unsafe { std::ptr::read_unaligned(hdr_buf.as_ptr() as *const _) };
+                            if hdr.magic != ENCODED_MAGIC
+                                || hdr.payload_len == 0
+                                || hdr.payload_len > 16 * 1024 * 1024
+                            {
+                                warn!(magic = format_args!("{:#x}", hdr.magic), len = hdr.payload_len, "invalid vr-encoded.sock header");
+                                break;
+                            }
+                            payload_buf.resize(hdr.payload_len as usize, 0);
+                            let read_pay = tokio::select! {
+                                res = stop_enc.changed() => {
+                                    if res.is_err() || *stop_enc.borrow() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                r = stream.read_exact(&mut payload_buf) => r,
+                            };
+                            if read_pay.is_err() {
+                                break;
+                            }
+
+                            if !direct_c.swap(true, Ordering::AcqRel) {
+                                // Stop any SHM/FFmpeg fallback immediately once direct NVENC delivers frames
+                                let _ = fb_stop_tx_c.send(true);
+                            }
+
+                            let is_left = hdr.eye == 0;
+                            let tx_ch = if is_left {
+                                lch.load(Ordering::Relaxed)
+                            } else {
+                                rch.load(Ordering::Relaxed)
+                            };
+                            let pose = PoseHeader {
+                                orientation: hdr.orientation,
+                                position: hdr.position,
+                            };
+                            let pose_ts = if hdr.pose_ts_ns > 0 {
+                                hdr.pose_ts_ns
+                            } else {
+                                now_ns()
+                            };
+                            let cap_ts = if hdr.capture_ts_ns > 0 {
+                                hdr.capture_ts_ns
+                            } else {
+                                now_ns()
+                            };
+
+                            let pkt = match package_type {
+                                PackageType::KDynamicExtension => {
+                                    let exts = [
+                                        DynamicExtension::LayerInfo(pose),
+                                        DynamicExtension::TimeStatics {
+                                            pose_generated_timestamp_ns: pose_ts,
+                                            capture_start_timestamp_ns: cap_ts,
+                                            present_time_cost_ns: 0,
+                                        },
+                                        DynamicExtension::CodecInfo {
+                                            start_timestamp_ms: hdr.encode_start_ms,
+                                            finish_timestamp_ms: hdr.encode_finish_ms,
+                                        },
+                                        DynamicExtension::GazePoint2D {
+                                            x: hdr.gaze[0],
+                                            y: hdr.gaze[1],
+                                        },
+                                    ];
+                                    serialize_dynamic_extension_packet(
+                                        hdr.frame_index,
+                                        &exts,
+                                        &payload_buf,
+                                    )
+                                }
+                                PackageType::KRaw => Bytes::copy_from_slice(&payload_buf),
+                                _ => {
+                                    let ph = PicoDynamicHeader {
+                                        frame_index: hdr.frame_index,
+                                        pose,
+                                        gaze_x: hdr.gaze[0],
+                                        gaze_y: hdr.gaze[1],
+                                        timestamp_ns: pose_ts,
+                                        stat_encode_start: 0,
+                                        stat_encode_finish: 0,
+                                        stat_present_cost: 0,
+                                    };
+                                    ph.serialize(&payload_buf)
+                                }
+                            };
+
+                            if is_left {
+                                hub_c.steamvr_frames_captured.fetch_add(1, Ordering::Relaxed);
+                                stat_frames_l += 1;
+                                stat_bytes_l += payload_buf.len() as u64;
+                                if !logged_first_l {
+                                    logged_first_l = true;
+                                    info!(
+                                        eye = "left_eye",
+                                        channel = tx_ch,
+                                        frame_index = hdr.frame_index,
+                                        width = hdr.width,
+                                        height = hdr.height,
+                                        codec = hdr.codec,
+                                        bytes = pkt.len(),
+                                        idr = (hdr.flags & 1) != 0,
+                                        "first zero-copy NVENC VR eye frame transmitted to HMD"
+                                    );
+                                }
+                                if last_stat_at.elapsed() >= Duration::from_secs(5) {
+                                    let avg_kb = if stat_frames_l > 0 {
+                                        (stat_bytes_l / stat_frames_l) / 1024
+                                    } else {
+                                        0
+                                    };
+                                    info!(
+                                        direct_nvenc_frames_5s = stat_frames_l,
+                                        avg_eye_kb = avg_kb,
+                                        res = format_args!("{}x{}", hdr.width, hdr.height),
+                                        "zero-copy NVENC VR stats"
+                                    );
+                                    stat_frames_l = 0;
+                                    stat_bytes_l = 0;
+                                    last_stat_at = Instant::now();
+                                }
+                            } else if !logged_first_r {
+                                logged_first_r = true;
+                                info!(
+                                    eye = "right_eye",
+                                    channel = tx_ch,
+                                    frame_index = hdr.frame_index,
+                                    width = hdr.width,
+                                    height = hdr.height,
+                                    codec = hdr.codec,
+                                    bytes = pkt.len(),
+                                    idr = (hdr.flags & 1) != 0,
+                                    "first zero-copy NVENC VR eye frame transmitted to HMD"
+                                );
+                            }
+                            sender_c.try_send_video(tx_ch, pkt);
+                        }
+                        debug!("driver_pico_linux.so disconnected from vr-encoded.sock");
+                    }
+                }
+            }
+
+            if let Some(id) = bound_id {
+                if std::fs::metadata(&sock_path)
+                    .ok()
+                    .map(|m| (m.dev(), m.ino()))
+                    == Some(id)
+                {
+                    let _ = std::fs::remove_file(&sock_path);
+                }
+            }
+            debug!("zero-copy VR encoded receiver stopped");
+        });
+    }
+
+    // Delayed fallback launcher: only spawns SHM + FFmpeg/VAAPI if direct NVENC hasn't activated
+    // within 2.5s (or immediately if `VrFrameSource::TestScene` is requested).
+    tokio::spawn(async move {
+        if frame_source != VrFrameSource::TestScene {
+            let mut stop_wait = stop_rx.clone();
+            tokio::select! {
+                _ = stop_wait.changed() => {
+                    if *stop_wait.borrow() {
+                        return;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(2500)) => {}
+            }
+            if direct_active.load(Ordering::Acquire) || *stop_rx.borrow() || *fb_stop_rx.borrow() {
+                return;
+            }
+            info!("direct NVENC not active after 2.5s -> starting SHM/FFmpeg VR fallback pipeline");
+        }
+
+        let (left_raw_tx, left_raw_rx) = mpsc::channel::<(Vec<u8>, FramePoseMeta)>(3);
+        let (right_raw_tx, right_raw_rx) = mpsc::channel::<(Vec<u8>, FramePoseMeta)>(3);
+
+        spawn_eye_encode_and_send(
+            "left_eye",
+            true,
+            left_channel,
+            package_type,
+            per_eye_cfg.clone(),
+            Arc::clone(&hub),
+            sender.clone(),
+            left_raw_rx,
+            fb_lkf_rx,
+            fb_stop_rx.clone(),
+        );
+        spawn_eye_encode_and_send(
+            "right_eye",
+            false,
+            right_channel,
+            package_type,
+            per_eye_cfg.clone(),
+            Arc::clone(&hub),
+            sender,
+            right_raw_rx,
+            fb_rkf_rx,
+            fb_stop_rx.clone(),
+        );
+
+        let w = per_eye_cfg.width as usize;
+        let h = per_eye_cfg.height as usize;
+        let fps = per_eye_cfg.fps.max(1);
+        let stop_prod = fb_stop_rx;
+
+        let _ = std::thread::Builder::new()
+            .name("pico-vr-capture".into())
+            .spawn(move || {
+                let mut shm_reader = if frame_source != VrFrameSource::TestScene {
+                    match SteamVrShmReader::open_or_create() {
+                        Ok(r) => Some(r),
+                        Err(e) => {
+                            warn!("failed to open SteamVR SHM frame buffer ({e}); falling back to test scene");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let frame_interval = Duration::from_nanos(1_000_000_000 / fps as u64);
+                let mut next_tick = Instant::now();
+                let mut frame_no: u32 = 0;
+                let mut pair_frame_index: u32 = 1;
+                let mut last_shm_frame_at = Instant::now() - Duration::from_secs(10);
+                let mut last_stat_at = Instant::now();
+                let mut stat_shm_frames: u64 = 0;
+                let mut logged_first_pose = false;
+
+                while !*stop_prod.borrow() {
+                    if left_raw_tx.is_closed() && right_raw_tx.is_closed() {
+                        break;
+                    }
+
+                    let snap = hub.snapshot();
+                    if snap.hmd.active && !logged_first_pose {
+                        logged_first_pose = true;
+                        info!(
+                            pos = ?snap.hmd.position,
+                            rot = ?snap.hmd.orientation,
+                            eye_active = snap.eye.active,
+                            left_gaze = ?snap.eye.left_gaze_2d,
+                            "first live HMD 6DoF pose received during VR streaming"
+                        );
+                    }
+                    let capture_ns = now_ns();
+                    let pose_hdr = PoseHeader {
+                        orientation: snap.hmd.orientation,
+                        position: snap.hmd.position,
+                    };
+                    let pose_ts = if snap.hmd.timestamp_ns > 0 {
+                        snap.hmd.timestamp_ns
+                    } else {
+                        capture_ns
+                    };
+                    let left_gaze = if snap.eye.active
+                        && (snap.eye.left_gaze_2d[0] != 0.0 || snap.eye.left_gaze_2d[1] != 0.0)
+                    {
+                        snap.eye.left_gaze_2d
+                    } else {
+                        [0.5, 0.5]
+                    };
+                    let right_gaze = if snap.eye.active
+                        && (snap.eye.right_gaze_2d[0] != 0.0 || snap.eye.right_gaze_2d[1] != 0.0)
+                    {
+                        snap.eye.right_gaze_2d
+                    } else {
+                        [0.5, 0.5]
+                    };
+
+                    let mut pushed_real = false;
+                    if let Some(reader) = shm_reader.as_mut() {
+                        if let Some((left_rgba, right_rgba, shm_ts, shm_lg, shm_rg)) =
+                            reader.try_read_stereo_rgba(w, h)
+                        {
+                            let meta_ts = if shm_ts > 0 { shm_ts } else { capture_ns };
+                            let sanitize_gaze = |g: [f32; 2], fallback: [f32; 2]| {
+                                if g[0].is_finite()
+                                    && g[1].is_finite()
+                                    && (g[0].abs() > 1e-4 || g[1].abs() > 1e-4)
+                                {
+                                    [g[0].clamp(0.1875, 0.8125), g[1].clamp(0.1875, 0.8125)]
+                                } else {
+                                    fallback
+                                }
+                            };
+                            let lg = sanitize_gaze(shm_lg, left_gaze);
+                            let rg = sanitize_gaze(shm_rg, right_gaze);
+                            if left_raw_tx.capacity() > 0 && right_raw_tx.capacity() > 0 {
+                                let fidx = pair_frame_index;
+                                pair_frame_index = pair_frame_index.wrapping_add(1).max(1);
+                                let _ = left_raw_tx.try_send((
+                                    left_rgba,
+                                    FramePoseMeta {
+                                        frame_index: fidx,
+                                        pose: pose_hdr,
+                                        pose_ts,
+                                        capture_ns: meta_ts,
+                                        gaze: lg,
+                                    },
+                                ));
+                                let _ = right_raw_tx.try_send((
+                                    right_rgba,
+                                    FramePoseMeta {
+                                        frame_index: fidx,
+                                        pose: pose_hdr,
+                                        pose_ts,
+                                        capture_ns: meta_ts,
+                                        gaze: rg,
+                                    },
+                                ));
+                                hub.steamvr_frames_captured.fetch_add(1, Ordering::Relaxed);
+                                stat_shm_frames += 1;
+                            }
+                            last_shm_frame_at = Instant::now();
+                            pushed_real = true;
+                        }
+                    }
+                    if last_stat_at.elapsed() >= Duration::from_secs(5) {
+                        info!(
+                            shm_frames_5s = stat_shm_frames,
+                            hmd_active = snap.hmd.active,
+                            hmd_pos = ?snap.hmd.position,
+                            "VR capture stats"
+                        );
+                        stat_shm_frames = 0;
+                        last_stat_at = Instant::now();
+                    }
+
+                    if !pushed_real
+                        && frame_source != VrFrameSource::SteamVrOnly
+                        && last_shm_frame_at.elapsed() > Duration::from_millis(500)
+                    {
+                        if left_raw_tx.capacity() > 0 && right_raw_tx.capacity() > 0 {
+                            let fidx = pair_frame_index;
+                            pair_frame_index = pair_frame_index.wrapping_add(1).max(1);
+                            let left_rgba =
+                                render_vr_horizon_frame(w, h, &snap.hmd.orientation, -0.5, frame_no);
+                            let right_rgba =
+                                render_vr_horizon_frame(w, h, &snap.hmd.orientation, 0.5, frame_no);
+                            let _ = left_raw_tx.try_send((
+                                left_rgba,
+                                FramePoseMeta {
+                                    frame_index: fidx,
+                                    pose: pose_hdr,
+                                    pose_ts,
+                                    capture_ns,
+                                    gaze: left_gaze,
+                                },
+                            ));
+                            let _ = right_raw_tx.try_send((
+                                right_rgba,
+                                FramePoseMeta {
+                                    frame_index: fidx,
+                                    pose: pose_hdr,
+                                    pose_ts,
+                                    capture_ns,
+                                    gaze: right_gaze,
+                                },
+                            ));
+                        }
+                    }
+
+                    frame_no = frame_no.wrapping_add(1);
+                    next_tick += frame_interval;
+                    let now = Instant::now();
+                    if next_tick > now {
+                        std::thread::sleep(next_tick - now);
+                    } else {
+                        next_tick = now;
+                    }
+                }
+                debug!("VR stereo SHM fallback producer thread exited");
+            });
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_eye_encode_and_send(
     eye_name: &'static str,
     is_left: bool,
-    video_channel: u8,
+    video_channel: Arc<AtomicU8>,
     package_type: PackageType,
     cfg: VideoEncoderConfig,
     hub: Arc<VrTrackingHub>,
@@ -1031,11 +1523,13 @@ fn spawn_eye_encode_and_send(
 ) {
     tokio::spawn(async move {
         let (enc_tx, mut enc_rx) = mpsc::channel::<(Bytes, Option<FramePoseMeta>)>(8);
-        spawn_raw_rgb_encoder(cfg.clone(), raw_rx, enc_tx, keyframe_rx, stop_rx.clone());
+        // Use `rgb0` (4-byte RGBA ignoring alpha) so NVENC performs RGB->YUV420p directly in silicon
+        // with zero CPU swscale overhead, while VAAPI/SW automatically convert `rgb0` -> `nv12`/`yuv420p`.
+        spawn_raw_frame_encoder(cfg.clone(), "rgb0", raw_rx, enc_tx, keyframe_rx, stop_rx.clone());
 
         info!(
             eye = eye_name,
-            channel = video_channel,
+            channel = video_channel.load(Ordering::Relaxed),
             width = cfg.width,
             height = cfg.height,
             fps = cfg.fps,
@@ -1043,25 +1537,37 @@ fn spawn_eye_encode_and_send(
             "VR eye encoder pipeline active"
         );
 
-        let mut frame_index: u32 = 1;
+        let mut fallback_frame_index: u32 = 1;
+        let mut logged_first_sent = false;
         loop {
             tokio::select! {
                 res = stop_rx.changed() => {
                     if res.is_err() || *stop_rx.borrow() {
-                        info!(eye = eye_name, channel = video_channel, "stopping VR eye video stream");
+                        info!(eye = eye_name, channel = video_channel.load(Ordering::Relaxed), "stopping VR eye video stream");
                         break;
                     }
                 }
                 maybe_au = enc_rx.recv() => {
                     let Some((au, maybe_meta)) = maybe_au else {
-                        debug!(eye = eye_name, channel = video_channel, "VR eye encoder channel closed");
+                        debug!(eye = eye_name, channel = video_channel.load(Ordering::Relaxed), "VR eye encoder channel closed");
                         break;
                     };
                     let t_ms = now_ms();
                     let t_ns = now_ns();
                     let meta = maybe_meta.unwrap_or_else(|| {
                         let snap = hub.snapshot();
+                        let g = if is_left {
+                            snap.eye.left_gaze_2d
+                        } else {
+                            snap.eye.right_gaze_2d
+                        };
+                        let gaze = if snap.eye.active && (g[0] != 0.0 || g[1] != 0.0) {
+                            g
+                        } else {
+                            [0.5, 0.5]
+                        };
                         FramePoseMeta {
+                            frame_index: fallback_frame_index,
                             pose: PoseHeader {
                                 orientation: snap.hmd.orientation,
                                 position: snap.hmd.position,
@@ -1072,13 +1578,11 @@ fn spawn_eye_encode_and_send(
                                 t_ns
                             },
                             capture_ns: t_ns,
-                            gaze: if is_left {
-                                snap.eye.left_gaze_2d
-                            } else {
-                                snap.eye.right_gaze_2d
-                            },
+                            gaze,
                         }
                     });
+                    let frame_index = meta.frame_index;
+                    fallback_frame_index = frame_index.wrapping_add(1).max(1);
 
                     let pkt = match package_type {
                         PackageType::KDynamicExtension => {
@@ -1115,8 +1619,18 @@ fn spawn_eye_encode_and_send(
                             hdr.serialize(&au)
                         }
                     };
-                    sender.try_send_video(video_channel, pkt);
-                    frame_index = frame_index.wrapping_add(1);
+                    let tx_ch = video_channel.load(Ordering::Relaxed);
+                    if !logged_first_sent {
+                        logged_first_sent = true;
+                        info!(
+                            eye = eye_name,
+                            channel = tx_ch,
+                            frame_index,
+                            bytes = pkt.len(),
+                            "first VR eye video frame transmitted to HMD"
+                        );
+                    }
+                    sender.try_send_video(tx_ch, pkt);
                 }
             }
         }
@@ -1140,38 +1654,38 @@ fn render_vr_horizon_frame(
     let yaw_px = ((yaw * 220.0 + eye_offset * 40.0) as i32).rem_euclid(128);
     let pulse = ((frame_no % 120) as i32 - 60).unsigned_abs() as u8;
 
-    let mut rgb = vec![0u8; width * height * 3];
+    let mut rgba = vec![255u8; width * height * 4];
     for y in 0..height {
-        let row_off = y * width * 3;
+        let row_off = y * width * 4;
         let is_sky = (y as i32) < horizon_y;
         let is_horizon = ((y as i32) - horizon_y).abs() <= 2;
         for x in 0..width {
-            let px = row_off + x * 3;
+            let px = row_off + x * 4;
             if is_horizon {
-                rgb[px] = 255;
-                rgb[px + 1] = 210;
-                rgb[px + 2] = 60;
+                rgba[px] = 255;
+                rgba[px + 1] = 210;
+                rgba[px + 2] = 60;
             } else if is_sky {
                 let g = ((y * 120) / height.max(1)) as u8;
-                rgb[px] = 18;
-                rgb[px + 1] = 40 + g / 2;
-                rgb[px + 2] = 90 + g;
+                rgba[px] = 18;
+                rgba[px + 1] = 40 + g / 2;
+                rgba[px + 2] = 90 + g;
             } else {
                 let gx = ((x as i32 + yaw_px) & 63) < 3;
                 let gy = (((y as i32 - horizon_y) * 2) & 63) < 3;
                 if gx || gy {
-                    rgb[px] = 40 + pulse;
-                    rgb[px + 1] = 200;
-                    rgb[px + 2] = 180;
+                    rgba[px] = 40 + pulse;
+                    rgba[px + 1] = 200;
+                    rgba[px + 2] = 180;
                 } else {
-                    rgb[px] = 22;
-                    rgb[px + 1] = 28;
-                    rgb[px + 2] = 36;
+                    rgba[px] = 22;
+                    rgba[px + 1] = 28;
+                    rgba[px + 2] = 36;
                 }
             }
         }
     }
-    rgb
+    rgba
 }
 
 #[cfg(test)]

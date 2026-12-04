@@ -13,9 +13,9 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -26,7 +26,9 @@ use tracing::{debug, info, trace, warn};
 use uuid::Uuid;
 
 use crate::desktop::capture::spawn_desktop_video_streamer;
-use crate::desktop::display::{apply_os_display_layout, detect_displays};
+use crate::desktop::display::{
+    apply_os_display_layout, detect_displays, detect_kscreen_logical_rects,
+};
 use crate::desktop::input::VirtualInputDevice;
 use crate::desktop::virtual_display::VirtualDisplayManager;
 use crate::media::audio::{
@@ -46,7 +48,8 @@ use crate::proto::ps_rpc::pico_connect::{
     DisplayStreamingParam, DynamicCommandEvent, GetSteamVrStateRequest,
     GetSteamVrStateResponse, InitializeSteamVrDriverRequest, InitializeSteamVrDriverResponse,
     InputDeviceEvent, LaunchDisplayRequest, LaunchDisplayResponse, LaunchSteamVrRequest,
-    LaunchSteamVrResponse, MotionEvent, MultiMotionEvent, MultipleTouchEvent, PchActiveEvent,
+    LaunchSteamVrResponse, MotionEvent, MultiMotionEvent, MultipleTouchEvent,
+    OperateGameEnvCheckEvent, PchActiveEvent,
     PchEnableEvent, PchRequestEvent, PchWindowMapEvent, PicoConnectAppInfo, PicoConnectStateType,
     ResetConnectPermissionEvent, Resolution, SetDisplayResolutionRequest,
     SetDisplayResolutionResponse, SetPrivacyModeRequest,
@@ -57,8 +60,8 @@ use crate::proto::ps_rpc::pico_connect::{
     StopDisplayDetectRequest, StopDisplayDetectResponse, StopDisplayStreamingRequest,
     StopDisplayStreamingResponse, StopSteamVrDriverRequest, StopSteamVrDriverResponse,
     StopSteamVrStreamingRequest, StopSteamVrStreamingResponse, StreamingContentType,
-    UpdateDesktopStreamingStatisticsEvent, UpdateDisplayLayoutEvent,
-    UpdateStreamingStatisticsEvent,
+    UpdateDesktopStreamingStatisticsEvent, UpdateDisplayLayoutEvent, UpdateGameEnvStateEvent,
+    UpdateSteamVrStateEvent, UpdateStreamingStatisticsEvent, XrShellInputButtonEvent,
 };
 use crate::proto::ps_rpc::video_codec_config::{VideoBitDepth, VideoCodecType};
 use crate::proto::ps_rpc::{
@@ -166,27 +169,55 @@ pub struct ServerConfig {
     pub osc_target: SocketAddr,
 }
 
+/// Build the default advertised PC device name using the system hostname (e.g. `my-pc (Linux)`).
+pub fn default_device_name() -> String {
+    #[cfg(unix)]
+    let host = {
+        let mut buf = [0u8; 256];
+        let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+        if rc == 0 {
+            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            String::from_utf8_lossy(&buf[..len]).trim().to_string()
+        } else {
+            String::new()
+        }
+    };
+    #[cfg(not(unix))]
+    let host = String::new();
+
+    let host = if !host.is_empty() {
+        host
+    } else {
+        std::fs::read_to_string("/etc/hostname")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Linux-Host".to_string())
+    };
+    format!("{host} (Linux)")
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             service_id: format!("xre_{}", &Uuid::new_v4().to_string()[..8]),
             device_id: Uuid::new_v4().to_string(),
-            device_name: "Linux-PICO-Host".to_string(),
+            device_name: default_device_name(),
             device_os_type: "Windows".to_string(),
             codec: VideoCodecType::KH265,
             encoder_backend: EncoderBackend::Auto,
             capture_source: CaptureSource::Auto,
             desktop_fps: 60,
             desktop_bitrate_kbps: 30_000,
-            vr_width: 2592,
-            vr_height: 2592,
+            vr_width: 3840,
+            vr_height: 3840,
             vr_fps: 90,
-            vr_bitrate_kbps: 150_000,
-            vr_resolution_preset: "ultra".to_string(),
+            vr_bitrate_kbps: 200_000,
+            vr_resolution_preset: "uhdplus".to_string(),
             bit_depth_10: false,
             asw_enabled: false,
             super_resolution: false,
-            sharpen_rate: 75,
+            sharpen_rate: 20,
             desktop_sharpen_rate: 0,
             gamma: 1.0,
             color_mode: "default".to_string(),
@@ -194,7 +225,7 @@ impl Default for ServerConfig {
             frame_buffer: true,
             performance_panel: false,
             pch_enabled: true,
-            sync_layout_to_os: false,
+            sync_layout_to_os: true,
             package_type: PackageType::KDynamicExtension,
             vr_frame_source: VrFrameSource::Auto,
             enable_face_tracking: true,
@@ -236,7 +267,7 @@ impl ServerConfig {
             device_id: self.device_id.clone(),
             device_name: self.device_name.clone(),
             device_os_type: self.device_os_type.clone(),
-            device_version: "20.6.7.8".to_string(),
+            device_version: "10.0.22631".to_string(),
         }
     }
 
@@ -249,14 +280,25 @@ impl ServerConfig {
         }
     }
 
+    /// Official PICO Connect v20.6.7 `PICOConnectAppInfo` schema (verified from Electron `app.asar`):
+    /// `app_version_code: 10`, `platform_type: "win32" | "darwin"`, `memory_size: "<N> GB"`.
     pub fn app_info(&self) -> PicoConnectAppInfo {
+        let platform_type = if self.device_os_type.eq_ignore_ascii_case("Windows") {
+            "win32".to_string()
+        } else if self.device_os_type.eq_ignore_ascii_case("macOS")
+            || self.device_os_type.eq_ignore_ascii_case("Darwin")
+        {
+            "darwin".to_string()
+        } else {
+            self.device_os_type.clone()
+        };
         PicoConnectAppInfo {
-            app_version_code: 20_06_07_08,
+            app_version_code: 10,
             app_version_name: "20.6.7.8".to_string(),
-            platform_type: self.device_os_type.clone(),
-            platform_version_name: "Linux".to_string(),
+            platform_type,
+            platform_version_name: "10.0.22631".to_string(),
             cpu_model: "Linux x86_64".to_string(),
-            memory_size: "32GB".to_string(),
+            memory_size: "32 GB".to_string(),
             graphics_card: "NVIDIA/Linux GPU".to_string(),
             device_id: self.device_id.as_bytes().to_vec(),
         }
@@ -287,18 +329,20 @@ impl ServerConfig {
         }
     }
 
-    /// Exact official PICO Connect v20.6.7 nested `config_json` schema (`game`, `desktop`, `general`, `lab`),
-    /// verified directly from official `PICOConnect-v20.6.7.8` Electron `index.js`.
+    /// Exact official PICO Connect v20.6.7 wire `config_json_string` schema (`game`, `desktop`,
+    /// `connect`, `audio`), verified directly from `InitializePICOConnectInfoEvent` in official
+    /// `PICOConnect-v20.6.7.8` Electron `app.asar` (`lp(e)` / `up(e)` / `pp(e)`).
     pub fn default_config_json(&self) -> String {
         let codec_str = match self.codec {
             VideoCodecType::KH265 => "hevc",
             VideoCodecType::KAv1 => "av1",
             _ => "avc",
         };
+        let (vr_w, vr_h) = self.effective_vr_resolution();
         let mbps = (self.vr_bitrate_kbps / 1000).clamp(20, self.max_vr_bitrate_kbps() / 1000);
         let bit_depth = self.effective_bit_depth();
-        let sharpen = self.sharpen_rate.min(100);
-        let desk_sharpen = self.desktop_sharpen_rate.min(100);
+        let sharpen = (self.sharpen_rate.min(95) as f64) / 100.0;
+        let desk_sharpen = (self.desktop_sharpen_rate.min(95) as f64) / 100.0;
         let gamma = if self.gamma.is_finite() {
             self.gamma.clamp(0.5, 1.5)
         } else {
@@ -309,37 +353,72 @@ impl ServerConfig {
         } else {
             1.0
         };
+        let effective_gamma = if self.dpvr_mode {
+            dpvr_gamma as f64
+        } else {
+            0.9 * (gamma as f64)
+        };
+        let effective_color = if self.dpvr_mode {
+            self.dpvr_color_mode.as_str()
+        } else {
+            self.color_mode.as_str()
+        };
         let ft_mode = if self.enable_face_tracking {
             self.face_tracking_mode as i32
         } else {
             0
         };
+        let body_joints = [0, 1, 2, 4, 5, 9, 10, 11, 16, 17, 18, 19, 20, 21]
+            .into_iter()
+            .map(|jt| serde_json::json!({ "jointType": jt, "enableFlag": false }))
+            .collect::<Vec<_>>();
 
         serde_json::json!({
             "game": {
-                "resolution": self.vr_resolution_preset,
-                "bitrate": {
-                    "smooth": mbps,
-                    "sd": mbps,
-                    "hd": mbps,
-                    "ultra": mbps,
-                    "uhd": mbps,
-                    "uhdplus": mbps,
-                    "legend": mbps,
-                    "legendplus": mbps
+                "resolution": {
+                    "width": vr_w,
+                    "height": vr_h
                 },
+                "bitrateMbps": mbps,
                 "autoBitrate": self.auto_bitrate,
-                "frameBuffer": self.frame_buffer,
                 "codec": codec_str,
                 "bitDepth": bit_depth,
-                "asw": self.asw_enabled && !self.dpvr_mode,
+                "bright": 1,
+                "saturation": 1.2,
+                "contrast": 1,
                 "sharpenRate": sharpen,
+                "colorMode": effective_color,
+                "gamma": effective_gamma,
+                "frameBuffer": self.frame_buffer,
+                "asw": self.asw_enabled && !self.dpvr_mode,
                 "superResolution": self.super_resolution,
-                "gamma": gamma,
-                "colorMode": self.color_mode,
-                "handTracking": self.enable_hand_tracking,
+                "dpMode": self.effective_dp_mode(),
+                "faceTrackingMode": ft_mode,
+                "faceTrackingTransferProtocol": 0,
+                "controllerSensitivity": 25,
+                "hmdSensitivity": 33,
                 "performancePanel": self.performance_panel,
-                "dpMode": self.effective_dp_mode()
+                "handTracking": self.enable_hand_tracking,
+                "alpha_extension": false,
+                "depth_extension": false,
+                "vstChromaKey": {
+                    "enabled": false,
+                    "algorithm": 3,
+                    "keyColor": [1, 0.35, 0.37],
+                    "similarity": 0.1,
+                    "smoothness": 0.03,
+                    "spill": 0,
+                    "saturationGuard": 0.18,
+                    "svWeight": 0.25,
+                    "transparency": 1,
+                    "historyColors": [],
+                    "edgeSmoothing": true
+                },
+                "bodyTracker": body_joints,
+                "controllerOffset": {
+                    "left": { "x": 0, "y": 0, "z": 0, "pitch": 0, "yaw": 0, "roll": 0 },
+                    "right": { "x": 0, "y": 0, "z": 0, "pitch": 0, "yaw": 0, "roll": 0 }
+                }
             },
             "desktop": {
                 "sharpenRate": desk_sharpen,
@@ -347,22 +426,20 @@ impl ServerConfig {
                 "clipboard": true,
                 "privacyMode": false
             },
-            "general": {
+            "connect": {
                 "autoConnect": true,
+                "verification": false,
+                "token": "",
+                "confirmWirelessConnect": false,
                 "autoKmReverseControl": self.pch_enabled
             },
-            "lab": {
-                "quic": false,
-                "faceTrackingMode": ft_mode,
-                "faceTrackingTransferProtocol": 0,
-                "bodyTracking": false,
-                "superResolution": self.super_resolution,
-                "gamma": gamma,
-                "runtime": "steamxr",
-                "dpvrMode": self.dpvr_mode,
-                "dpvrClarityMode": self.dpvr_clarity_mode.clamp(1, 3),
-                "dpvrColorMode": self.dpvr_color_mode,
-                "dpvrGamma": dpvr_gamma
+            "audio": {
+                "mic": true,
+                "micVolume": 50,
+                "output": "both",
+                "changeDefaultMic": true,
+                "micDenoise": true,
+                "desktopSpatialAudioEnabled": false
             }
         })
         .to_string()
@@ -375,6 +452,31 @@ enum ChannelRole {
     AudioSpeaker,
     AudioMicReceiver { mic_tx: mpsc::Sender<Bytes> },
     VrEventStream,
+}
+
+struct PortalDialogGuard {
+    status: Option<Arc<RwLock<RuntimeState>>>,
+}
+
+impl PortalDialogGuard {
+    fn new(status: Option<Arc<RwLock<RuntimeState>>>) -> Self {
+        if let Some(st) = &status {
+            if let Ok(mut guard) = st.write() {
+                guard.portal_dialog_active = true;
+            }
+        }
+        Self { status }
+    }
+}
+
+impl Drop for PortalDialogGuard {
+    fn drop(&mut self) {
+        if let Some(st) = &self.status {
+            if let Ok(mut guard) = st.write() {
+                guard.portal_dialog_active = false;
+            }
+        }
+    }
 }
 
 struct ActiveStreamGroup {
@@ -392,7 +494,14 @@ pub struct PeerSession {
     vdisp_mgr: VirtualDisplayManager,
     haptic_rx: Option<broadcast::Receiver<ControllerVibrationEvent>>,
     tracking_cmd_rx: Option<broadcast::Receiver<TrackingControlCmd>>,
+    tracking_cmd_tx: Option<broadcast::Sender<TrackingControlCmd>>,
     pch_input_rx: Option<broadcast::Receiver<InputDeviceEvent>>,
+    /// True while PC's Wayland InputCapture holds the cursor and requested PCH handover to HMD.
+    pch_requested_by_pc: bool,
+    /// Timestamp when the current PCH reverse-control handover started (grace period against initial edge hover).
+    pch_activated_at: Option<Instant>,
+    /// True once the HMD cursor has exited the PC desktop window (`HOVER_EXIT` or `inDisplayRegion=false`).
+    pch_left_pc_window: bool,
     stop_rx: Option<watch::Receiver<bool>>,
     input: VirtualInputDevice,
     next_req_id: AtomicU32,
@@ -401,6 +510,12 @@ pub struct PeerSession {
     local_switch_channel: Option<u8>,
     /// Remote TX switch channel HMD allocated & announced to us (`AllocateSwitchChannelEvent`).
     remote_switch_channel: Option<u8>,
+    desktop_event_channel: Option<u8>,
+    remote_event_channel: Option<u8>,
+    desktop_session_id: Option<Vec<u8>>,
+    desktop_event_stream: Option<EventStream>,
+    desktop_video_streams: HashMap<String, VideoStream>,
+    vr_video_stream_ids: Vec<Vec<u8>>,
     vr_event_channel: Option<u8>,
     connection_id: String,
     hmd_device_info: Option<DeviceInfo>,
@@ -409,6 +524,11 @@ pub struct PeerSession {
     active_desktop: HashMap<String, ActiveStreamGroup>,
     active_vr: Option<ActiveStreamGroup>,
     active_audio: Option<ActiveStreamGroup>,
+    active_audio_streams: Vec<AudioStream>,
+    /// Remote TX channel handles keyed by `stream_id`, updated when `SetStreamingSessionParamResponse`
+    /// returns the HMD's allocated remote RX channel numbers.
+    video_tx_channels: HashMap<Vec<u8>, (Arc<AtomicU8>, mpsc::Sender<()>)>,
+    audio_tx_channels: HashMap<Vec<u8>, Arc<AtomicU8>>,
     vr_driver_width: u32,
     vr_driver_height: u32,
     vr_driver_fps: u32,
@@ -450,13 +570,23 @@ impl PeerSession {
             vdisp_mgr: VirtualDisplayManager::new(),
             haptic_rx,
             tracking_cmd_rx,
+            tracking_cmd_tx: None,
             pch_input_rx: None,
+            pch_requested_by_pc: false,
+            pch_activated_at: None,
+            pch_left_pc_window: false,
             stop_rx,
             input: VirtualInputDevice::try_open(),
             next_req_id: AtomicU32::new(1),
             next_channel: 1,
             local_switch_channel: None,
             remote_switch_channel: None,
+            desktop_event_channel: None,
+            remote_event_channel: None,
+            desktop_session_id: None,
+            desktop_event_stream: None,
+            desktop_video_streams: HashMap::new(),
+            vr_video_stream_ids: Vec::new(),
             vr_event_channel: None,
             connection_id: Uuid::new_v4().to_string(),
             hmd_device_info: None,
@@ -465,6 +595,9 @@ impl PeerSession {
             active_desktop: HashMap::new(),
             active_vr: None,
             active_audio: None,
+            active_audio_streams: Vec::new(),
+            video_tx_channels: HashMap::new(),
+            audio_tx_channels: HashMap::new(),
             vr_driver_width: vr_w,
             vr_driver_height: vr_h,
             vr_driver_fps: vr_fps,
@@ -495,6 +628,14 @@ impl PeerSession {
 
     pub fn with_pch_input(mut self, pch_input_rx: broadcast::Receiver<InputDeviceEvent>) -> Self {
         self.pch_input_rx = Some(pch_input_rx);
+        self
+    }
+
+    pub fn with_tracking_cmd_tx(
+        mut self,
+        tracking_cmd_tx: broadcast::Sender<TrackingControlCmd>,
+    ) -> Self {
+        self.tracking_cmd_tx = Some(tracking_cmd_tx);
         self
     }
 
@@ -708,7 +849,9 @@ impl PeerSession {
                 } => {
                     match pinp {
                         Ok(ev) => {
-                            let _ = self.send_switch_notify(event_types::INPUT_DEVICE_EVENT, &ev).await;
+                            if self.app_connected && self.pch_requested_by_pc {
+                                let _ = self.send_switch_notify(event_types::INPUT_DEVICE_EVENT, &ev).await;
+                            }
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
                             trace!(skipped = n, "PCH input broadcast lagged");
@@ -754,9 +897,11 @@ impl PeerSession {
             }
         }
 
+        self.release_pch_on_disconnect();
         self.stop_desktop_streaming();
         self.stop_vr_streaming();
         self.stop_audio_streams();
+        self.vr_hub.set_stream_encoder(0, 0);
         self.vr_hub.reset_tracking_inputs();
         if let Some(st) = &self.status {
             if let Ok(mut guard) = st.write() {
@@ -764,6 +909,111 @@ impl PeerSession {
                     guard.connected_peer = None;
                 }
             }
+        }
+    }
+
+    /// Unconditionally return PCH mouse/keyboard control back to the Linux desktop
+    /// (e.g. before a KDE Wayland portal dialog pops up so the user can interact with it).
+    async fn force_release_pch_to_pc(&mut self) {
+        let was_active = self.pch_requested_by_pc;
+        self.pch_requested_by_pc = false;
+        self.pch_activated_at = None;
+        self.pch_left_pc_window = false;
+        if let Some(st) = &self.status {
+            if let Ok(mut guard) = st.write() {
+                guard.pch_active = false;
+            }
+        }
+        if was_active {
+            let main_display_id = self
+                .displays
+                .iter()
+                .find(|d| d.main_display)
+                .or_else(|| self.displays.first())
+                .and_then(|d| d.display_id.parse::<u64>().ok())
+                .unwrap_or(1);
+            let req_ev = PchRequestEvent {
+                cursor_screen_object_id: main_display_id,
+                mouse_position_x: 0.5,
+                mouse_position_y: 0.5,
+                active: false,
+            };
+            let _ = self
+                .send_switch_notify(event_types::PCH_REQUEST, &req_ev)
+                .await;
+        }
+        if let Some(tx) = &self.tracking_cmd_tx {
+            let _ = tx.send(TrackingControlCmd::ReleasePchCapture { cursor_pos: None });
+        }
+        info!(was_active, "forced PCH cursor release back to Linux desktop for portal dialog");
+    }
+
+    fn release_pch_on_disconnect(&mut self) {
+        if self.pch_requested_by_pc {
+            self.pch_requested_by_pc = false;
+            self.pch_activated_at = None;
+            self.pch_left_pc_window = false;
+            if let Some(st) = &self.status {
+                if let Ok(mut guard) = st.write() {
+                    guard.pch_active = false;
+                }
+            }
+            if let Some(tx) = &self.tracking_cmd_tx {
+                let _ = tx.send(TrackingControlCmd::ReleasePchCapture { cursor_pos: None });
+            }
+        }
+    }
+
+    async fn return_pch_cursor_to_pc(&mut self, display_id: &str, norm_x: f32, norm_y: f32) {
+        self.pch_requested_by_pc = false;
+        self.pch_activated_at = None;
+        self.pch_left_pc_window = false;
+
+        let display_id_u64 = display_id.parse::<u64>().unwrap_or(1);
+        let req_ev = PchRequestEvent {
+            cursor_screen_object_id: display_id_u64,
+            mouse_position_x: norm_x,
+            mouse_position_y: norm_y,
+            active: false,
+        };
+        let _ = self
+            .send_switch_notify(event_types::PCH_REQUEST, &req_ev)
+            .await;
+
+        if let Some(st) = &self.status {
+            if let Ok(mut guard) = st.write() {
+                guard.pch_active = false;
+            }
+        }
+
+        // Map `(display_id, norm_x, norm_y)` back to Wayland logical `(x, y)` inset by 24px
+        // from all outer monitor edges so releasing InputCapture doesn't bounce back into a 1px barrier.
+        let cursor_pos = self
+            .displays
+            .iter()
+            .find(|d| d.display_id == display_id)
+            .and_then(|d| {
+                let rects = detect_kscreen_logical_rects();
+                rects.get(&d.display_name).map(|lr| {
+                    let raw_x = lr.x as f64 + (norm_x.clamp(0.0, 1.0) as f64) * (lr.width as f64);
+                    let raw_y = lr.y as f64 + (norm_y.clamp(0.0, 1.0) as f64) * (lr.height as f64);
+                    let inset_x = (24.0_f64).min((lr.width as f64) * 0.25);
+                    let inset_y = (24.0_f64).min((lr.height as f64) * 0.25);
+                    let tx = raw_x.clamp(lr.x as f64 + inset_x, (lr.x + lr.width) as f64 - inset_x);
+                    let ty = raw_y.clamp(lr.y as f64 + inset_y, (lr.y + lr.height) as f64 - inset_y);
+                    (tx, ty)
+                })
+            });
+
+        info!(
+            display_id,
+            norm_x,
+            norm_y,
+            ?cursor_pos,
+            "HMD cursor re-entered PC window -> returning cursor focus to Linux desktop"
+        );
+        if let Some(tx) = &self.tracking_cmd_tx {
+            let _ = tx.send(TrackingControlCmd::ReleasePchCapture { cursor_pos });
         }
     }
 
@@ -819,20 +1069,64 @@ impl PeerSession {
             }
             TrackingControlCmd::SetPchActive {
                 active,
-                show_cursor,
+                show_cursor: _,
             } => {
-                let ev = PchActiveEvent {
+                if !self.app_connected {
+                    return Ok(());
+                }
+                self.pch_requested_by_pc = active;
+                self.pch_activated_at = if active { Some(Instant::now()) } else { None };
+                self.pch_left_pc_window = false;
+                let main_display_id = self
+                    .displays
+                    .iter()
+                    .find(|d| d.main_display)
+                    .or_else(|| self.displays.first())
+                    .and_then(|d| d.display_id.parse::<u64>().ok())
+                    .unwrap_or(1);
+                let req_ev = PchRequestEvent {
+                    cursor_screen_object_id: main_display_id,
+                    mouse_position_x: 1.0,
+                    mouse_position_y: 0.5,
                     active,
-                    show_cursor,
                 };
-                self.send_switch_notify(event_types::PCH_ACTIVE, &ev).await?;
+                self.send_switch_notify(event_types::PCH_REQUEST, &req_ev)
+                    .await?;
                 if let Some(st) = &self.status {
                     if let Ok(mut guard) = st.write() {
                         guard.pch_active = active;
                     }
                 }
-                debug!(active, show_cursor, "sent PCHActiveEvent to HMD");
+                info!(active, main_display_id, "sent PCHRequestEvent to HMD");
             }
+            TrackingControlCmd::SetPchRequest {
+                active,
+                display_id,
+                pos_x,
+                pos_y,
+            } => {
+                if !self.app_connected {
+                    return Ok(());
+                }
+                self.pch_requested_by_pc = active;
+                self.pch_activated_at = if active { Some(Instant::now()) } else { None };
+                self.pch_left_pc_window = false;
+                let req_ev = PchRequestEvent {
+                    cursor_screen_object_id: display_id,
+                    mouse_position_x: pos_x,
+                    mouse_position_y: pos_y,
+                    active,
+                };
+                self.send_switch_notify(event_types::PCH_REQUEST, &req_ev)
+                    .await?;
+                if let Some(st) = &self.status {
+                    if let Ok(mut guard) = st.write() {
+                        guard.pch_active = active;
+                    }
+                }
+                info!(active, display_id, pos_x, pos_y, "sent PCHRequestEvent to HMD");
+            }
+            TrackingControlCmd::ReleasePchCapture { .. } => {}
             TrackingControlCmd::SendPchInput(ev) => {
                 self.send_switch_notify(event_types::INPUT_DEVICE_EVENT, &ev)
                     .await?;
@@ -882,6 +1176,24 @@ impl PeerSession {
                 self.cfg.sync_layout_to_os = enable;
                 info!(enable, "updated sync_layout_to_os");
             }
+            TrackingControlCmd::SteamVrDriverStateChanged(connected) => {
+                if self.app_connected {
+                    let state = if self.active_vr.is_some() {
+                        SteamVrState::KSteamVrStateStreaming
+                    } else if connected {
+                        SteamVrState::KSteamVrStateConnected
+                    } else {
+                        SteamVrState::KSteamVrStateInstalled
+                    };
+                    let ev = UpdateSteamVrStateEvent {
+                        steamvr_state: state as i32,
+                    };
+                    let _ = self
+                        .send_switch_notify(event_types::UPDATE_STEAMVR_STATE, &ev)
+                        .await;
+                    info!(connected, ?state, "pushed UpdateSteamVRStateEvent to HMD");
+                }
+            }
             TrackingControlCmd::UpdateVrConfig {
                 dpvr_mode,
                 dpvr_clarity_mode,
@@ -924,7 +1236,7 @@ impl PeerSession {
     }
 
     async fn send_face_tracking_state(
-        &self,
+        &mut self,
         enable: bool,
         mode: FaceTrackingMode,
     ) -> anyhow::Result<()> {
@@ -932,40 +1244,29 @@ impl PeerSession {
             enable_flag: enable,
             facial_simulation_mode: if enable { mode as i32 } else { 0 },
         };
-        let em = make_event_message(event_types::CHANGE_FACE_TRACKING_STATE, &ev);
-        let wire = encode_notify_proto(event_cmd::NOTIFY_EVENT, &em);
-        if let Some(ch) = self.vr_event_channel {
-            self.sender.send(ch, wire).await?;
-            info!(enable, mode = ?mode, ch, "sent ChangeFaceTrackingStateEvent on VR EventStream");
-        } else if let Some(sw) = self.remote_switch_channel.or(self.local_switch_channel) {
-            self.sender.send(sw, Bytes::from(em.encode_to_vec())).await?;
-        }
+        // Verified against HMD `SwitchPicoConnectDevice::ProcessPeerChangeFaceTrackingStateEvent`:
+        // state toggle events MUST be sent on the PICO Connect Switch channel (not VR EventStream).
+        self.send_switch_notify(event_types::CHANGE_FACE_TRACKING_STATE, &ev)
+            .await?;
+        info!(enable, mode = ?mode, "sent ChangeFaceTrackingStateEvent on Switch channel");
         Ok(())
     }
 
-    async fn send_eye_tracking_state(&self, enable: bool) -> anyhow::Result<()> {
+    async fn send_eye_tracking_state(&mut self, enable: bool) -> anyhow::Result<()> {
         let ev = ChangeEyeTrackingStateEvent { enable_flag: enable };
-        let em = make_event_message(event_types::CHANGE_EYE_TRACKING_STATE, &ev);
-        let wire = encode_notify_proto(event_cmd::NOTIFY_EVENT, &em);
-        if let Some(ch) = self.vr_event_channel {
-            self.sender.send(ch, wire).await?;
-            info!(enable, ch, "sent ChangeEyeTrackingStateEvent on VR EventStream");
-        } else if let Some(sw) = self.remote_switch_channel.or(self.local_switch_channel) {
-            self.sender.send(sw, Bytes::from(em.encode_to_vec())).await?;
-        }
+        // Verified against HMD `SwitchPicoConnectDevice::ProcessPeerChangeEyeTrackingStateEvent`.
+        self.send_switch_notify(event_types::CHANGE_EYE_TRACKING_STATE, &ev)
+            .await?;
+        info!(enable, "sent ChangeEyeTrackingStateEvent on Switch channel");
         Ok(())
     }
 
-    async fn send_hand_tracking_state(&self, enable: bool) -> anyhow::Result<()> {
+    async fn send_hand_tracking_state(&mut self, enable: bool) -> anyhow::Result<()> {
         let ev = ChangeHandTrackingStateEvent { enable_flag: enable };
-        let em = make_event_message(event_types::CHANGE_HAND_TRACKING_STATE, &ev);
-        let wire = encode_notify_proto(event_cmd::NOTIFY_EVENT, &em);
-        if let Some(ch) = self.vr_event_channel {
-            self.sender.send(ch, wire).await?;
-            info!(enable, ch, "sent ChangeHandTrackingStateEvent on VR EventStream");
-        } else if let Some(sw) = self.remote_switch_channel.or(self.local_switch_channel) {
-            self.sender.send(sw, Bytes::from(em.encode_to_vec())).await?;
-        }
+        // Verified against HMD `SwitchPicoConnectDevice::ProcessPeerChangeHandTrackingStateEvent`.
+        self.send_switch_notify(event_types::CHANGE_HAND_TRACKING_STATE, &ev)
+            .await?;
+        info!(enable, "sent ChangeHandTrackingStateEvent on Switch channel");
         Ok(())
     }
 
@@ -1052,13 +1353,9 @@ impl PeerSession {
     /// Returns `Ok(true)` if the peer just allocated its remote `"PICOConnect"` switch channel.
     fn handle_channel0_service_event(&mut self, em: &EventMessage) -> anyhow::Result<bool> {
         let raw_etype = String::from_utf8_lossy(&em.event_type);
-        let etype = if raw_etype.contains('.') {
-            raw_etype.into_owned()
-        } else {
-            format!("ps_rpc.{raw_etype}")
-        };
-        match etype.as_str() {
-            event_types::ALLOCATE_SWITCH_CHANNEL | "ps_rpc.AllocateSwitchChannelEvent" => {
+        let etype = raw_etype.rsplit('.').next().unwrap_or(raw_etype.as_ref());
+        match etype {
+            event_types::ALLOCATE_SWITCH_CHANNEL => {
                 let ev = AllocateSwitchChannelEvent::decode(em.contents.as_slice())?;
                 info!(
                     switch_type = %ev.switch_type,
@@ -1074,7 +1371,7 @@ impl PeerSession {
                     return Ok(true);
                 }
             }
-            event_types::RELEASE_SWITCH_CHANNEL | "ps_rpc.ReleaseSwitchChannelEvent" => {
+            event_types::RELEASE_SWITCH_CHANNEL => {
                 let ev = ReleaseSwitchChannelEvent::decode(em.contents.as_slice())?;
                 info!(
                     switch_type = %ev.switch_type,
@@ -1247,7 +1544,8 @@ impl PeerSession {
                         self.sender.send(CHANNEL_RPC_MAIN, wire).await?;
                         self.peer_connected = false;
                         self.app_connected = false;
-                        self.stop_desktop_streaming();
+                        self.release_pch_on_disconnect();
+        self.stop_desktop_streaming();
                         self.stop_vr_streaming();
                         self.clear_connected_status();
                     }
@@ -1481,12 +1779,8 @@ impl PeerSession {
         channel: u8,
     ) -> anyhow::Result<()> {
         let raw_etype = String::from_utf8_lossy(&em.event_type);
-        let etype = if raw_etype.contains('.') {
-            raw_etype.into_owned()
-        } else {
-            format!("ps_rpc.pico_connect.{raw_etype}")
-        };
-        match etype.as_str() {
+        let etype = raw_etype.rsplit('.').next().unwrap_or(raw_etype.as_ref());
+        match etype {
             // ======================== HANDSHAKE & PERMISSION ========================
             event_types::APPLY_CONNECT_PERMISSION_REQ => {
                 let req = ApplyConnectPermissionRequest::decode(em.contents.as_slice())?;
@@ -1553,7 +1847,7 @@ impl PeerSession {
                     external_device_info: Some(self.cfg.local_device_info()),
                     connection_type: self.connection_type() as i32,
                     state_type: PicoConnectStateType::KPicoConnectStateConnected as i32,
-                    config_json_str: self.cfg.default_config_json(),
+                    config_json_str: serde_json::json!({ "virtualDisplays": [] }).to_string(),
                 };
                 self.reply_event(
                     reply_req_id,
@@ -1567,7 +1861,8 @@ impl PeerSession {
                 let req = DisconnectFromPeerDeviceRequest::decode(em.contents.as_slice())?;
                 info!(reason = ?req.reason, "DisconnectFromPeerDeviceRequest");
                 self.app_connected = false;
-                self.stop_desktop_streaming();
+                self.release_pch_on_disconnect();
+        self.stop_desktop_streaming();
                 self.stop_vr_streaming();
                 self.clear_connected_status();
                 push_runtime_log(
@@ -1609,7 +1904,17 @@ impl PeerSession {
                 }
                 self.displays = displays;
                 self.sync_displays_to_runtime();
-                info!(count = self.displays.len(), "StartDisplayDetectRequest");
+                info!(
+                    count = self.displays.len(),
+                    displays = ?self.displays.iter().map(|d| (
+                        &d.display_id,
+                        &d.display_name,
+                        d.main_display,
+                        (d.origin_x, d.origin_y),
+                        d.current_resolution.as_ref().map(|r| (r.width, r.height, r.scale))
+                    )).collect::<Vec<_>>(),
+                    "StartDisplayDetectRequest"
+                );
                 let resp = StartDisplayDetectResponse {
                     request_id: req.request_id,
                     result: ok_result(),
@@ -1622,6 +1927,26 @@ impl PeerSession {
                     &resp,
                 )
                 .await?;
+                // Also register each display's desktop bounds for PCH edge-crossing mouse sharing
+                for d in &self.displays.clone() {
+                    let (w, h) = d
+                        .current_resolution
+                        .as_ref()
+                        .map(|r| (r.width, r.height))
+                        .unwrap_or((1920.0, 1080.0));
+                    let map_ev = PchWindowMapEvent {
+                        container_id: d.display_id.clone(),
+                        display_id: d.display_id.clone(),
+                        delete: false,
+                        desktop_origin_x: d.origin_x,
+                        desktop_origin_y: d.origin_y,
+                        desktop_width: w,
+                        desktop_height: h,
+                    };
+                    let _ = self
+                        .send_switch_notify(event_types::PCH_WINDOW_MAP, &map_ev)
+                        .await;
+                }
             }
             event_types::STOP_DISPLAY_DETECT_REQ => {
                 let req = StopDisplayDetectRequest::decode(em.contents.as_slice())?;
@@ -1661,20 +1986,60 @@ impl PeerSession {
             event_types::ADD_VIRTUAL_DISPLAY_REQ => {
                 let req = AddVirtualDisplayRequest::decode(em.contents.as_slice())?;
                 let fps = req.frame_rate.max(60) as u32;
-                let (vdisp, _node_id) = self
+                // Opening a KDE ScreenCast portal dialog requires desktop pointer interaction:
+                // unconditionally release PCH capture first and suppress re-capture until closed.
+                self.force_release_pch_to_pc().await;
+                let _portal_guard = PortalDialogGuard::new(self.status.clone());
+                let resp = match self
                     .vdisp_mgr
                     .create_virtual_display(1920, 1080, fps)
-                    .await?;
-                self.displays.push(vdisp.clone());
-                self.sync_displays_to_runtime();
-                push_runtime_log(
-                    &self.status,
-                    format!("Created virtual display: {}", vdisp.display_name),
-                );
-                let resp = AddVirtualDisplayResponse {
-                    request_id: req.request_id,
-                    result: ok_result(),
-                    display_info: Some(vdisp),
+                    .await
+                {
+                    Ok((vdisp, _node_id)) => {
+                        let (w, h) = vdisp
+                            .current_resolution
+                            .as_ref()
+                            .map(|r| (r.width, r.height))
+                            .unwrap_or((1920.0, 1080.0));
+                        let map_ev = PchWindowMapEvent {
+                            container_id: vdisp.display_id.clone(),
+                            display_id: vdisp.display_id.clone(),
+                            delete: false,
+                            desktop_origin_x: vdisp.origin_x,
+                            desktop_origin_y: vdisp.origin_y,
+                            desktop_width: w,
+                            desktop_height: h,
+                        };
+                        self.displays.push(vdisp.clone());
+                        self.sync_displays_to_runtime();
+                        push_runtime_log(
+                            &self.status,
+                            format!("Created virtual display: {}", vdisp.display_name),
+                        );
+                        let _ = self
+                            .send_switch_notify(event_types::PCH_WINDOW_MAP, &map_ev)
+                            .await;
+                        AddVirtualDisplayResponse {
+                            request_id: req.request_id,
+                            result: ok_result(),
+                            display_info: Some(vdisp),
+                        }
+                    }
+                    Err(e) => {
+                        warn!("AddVirtualDisplayRequest rejected or failed: {e}");
+                        push_runtime_log(
+                            &self.status,
+                            format!("Virtual display creation cancelled/failed: {e}"),
+                        );
+                        AddVirtualDisplayResponse {
+                            request_id: req.request_id,
+                            result: err_result(
+                                -1,
+                                format!("Virtual display creation cancelled or failed: {e}"),
+                            ),
+                            display_info: None,
+                        }
+                    }
                 };
                 self.reply_event(
                     reply_req_id,
@@ -1730,6 +2095,14 @@ impl PeerSession {
                 let req = StartDisplayStreamingRequest::decode(em.contents.as_slice())?;
                 info!(
                     streams = req.streaming_params.len(),
+                    params = ?req.streaming_params.iter().map(|p| (
+                        &p.display_id,
+                        p.resolution.as_ref().map(|r| (r.width, r.height)),
+                        p.capture_resolution.as_ref().map(|r| (r.width, r.height)),
+                        p.frame_rate,
+                        p.bitrate_kbps,
+                        p.rotation_clockwise_degree
+                    )).collect::<Vec<_>>(),
                     "StartDisplayStreamingRequest"
                 );
                 let applied = self.start_desktop_streaming(&req.streaming_params).await?;
@@ -1769,10 +2142,57 @@ impl PeerSession {
                     ids = ?req.display_ids,
                     "StopDisplayStreamingRequest"
                 );
-                if req.stop_all_flag || req.display_ids.is_empty() {
-                    self.stop_desktop_streaming();
+                let stop_all = req.stop_all_flag || req.display_ids.is_empty();
+                if stop_all {
+                    self.stop_desktop_video_only(None);
                 } else {
-                    self.stop_desktop_displays(&req.display_ids);
+                    self.stop_desktop_video_only(Some(&req.display_ids));
+                }
+                // Match official SwitchPicoConnectExternal::ProcessPeerStopDisplayStreamingRequest:
+                // send an updated SetStreamingSessionParamRequest (with content_type = Undef when
+                // stop_all or no desktop video streams remain, else Desktop) BEFORE replying
+                // StopDisplayStreamingResponse, so HMD's StreamingSessionDevice transitions
+                // GetContentType() back to kStreamingContentUndef and allows StartSteamVRStreamingRequest!
+                if let Some(session_id) = self.desktop_session_id.clone() {
+                    let all_stopped = stop_all || self.desktop_video_streams.is_empty();
+                    let next_content_type = if all_stopped {
+                        StreamingContentType::KStreamingContentUndef as i32
+                    } else {
+                        StreamingContentType::KStreamingContentDesktop as i32
+                    };
+                    let remaining_videos: Vec<VideoStream> =
+                        self.desktop_video_streams.values().cloned().collect();
+                    let session_param = SessionParam {
+                        session_id,
+                        description: b"desktop".to_vec(),
+                        connection_type: self.connection_type() as i32,
+                        audio_streams: self.active_audio_streams.clone(),
+                        video_streams: remaining_videos,
+                        event_streams: self.desktop_event_stream.iter().cloned().collect(),
+                        udp_probe: None,
+                    };
+                    let set_req = SetStreamingSessionParamRequest {
+                        request_id: Uuid::new_v4().to_string().into_bytes(),
+                        content_type: next_content_type,
+                        session_param: Some(session_param),
+                        config_json: self.cfg.default_config_json().into_bytes(),
+                        audio_config: Vec::new(),
+                    };
+                    if let Err(e) = self
+                        .send_switch_request(event_types::SET_STREAMING_SESSION_PARAM_REQ, &set_req)
+                        .await
+                    {
+                        warn!(
+                            ?e,
+                            "failed to send SetStreamingSessionParamRequest on StopDisplayStreamingRequest"
+                        );
+                    } else {
+                        info!(
+                            content_type = next_content_type,
+                            remaining_videos = self.desktop_video_streams.len(),
+                            "sent SetStreamingSessionParamRequest after StopDisplayStreamingRequest"
+                        );
+                    }
                 }
                 let resp = StopDisplayStreamingResponse {
                     request_id: req.request_id,
@@ -1805,22 +2225,69 @@ impl PeerSession {
             // ======================== DESKTOP INPUT EVENTS ========================
             event_types::MOTION_EVENT => {
                 if let Ok(ev) = MotionEvent::decode(em.contents.as_slice()) {
-                    self.input.handle_motion(&ev);
+                    if self.pch_requested_by_pc {
+                        // Never inject into PC /dev/uinput while InputCapture is active (would echo back into EIS!).
+                        // Instead, detect when the HMD cursor leaves a PC window and later moves back onto one,
+                        // and seamlessly deactivate PCH + release Wayland InputCapture at the exact re-entry point.
+                        if ev.action_event == 10 {
+                            // Android MotionEvent.ACTION_HOVER_EXIT
+                            self.pch_left_pc_window = true;
+                        } else if ev.action_event == 9 || ev.action_event == 7 {
+                            // ACTION_HOVER_ENTER (9) / ACTION_HOVER_MOVE (7)
+                            let grace_ok = self
+                                .pch_activated_at
+                                .is_some_and(|t| t.elapsed() >= Duration::from_millis(250));
+                            let well_inside = ev.normalized_x > 0.03
+                                && ev.normalized_x < 0.97
+                                && ev.normalized_y > 0.03
+                                && ev.normalized_y < 0.97;
+                            if grace_ok && (self.pch_left_pc_window || well_inside) {
+                                self.return_pch_cursor_to_pc(
+                                    &ev.display_id,
+                                    ev.normalized_x,
+                                    ev.normalized_y,
+                                )
+                                .await;
+                            }
+                        }
+                    } else {
+                        self.input.handle_motion(&ev);
+                    }
                 }
             }
             event_types::MULTI_MOTION_EVENT => {
-                if let Ok(ev) = MultiMotionEvent::decode(em.contents.as_slice()) {
-                    self.input.handle_multi_motion(&ev);
+                if !self.pch_requested_by_pc {
+                    if let Ok(ev) = MultiMotionEvent::decode(em.contents.as_slice()) {
+                        self.input.handle_multi_motion(&ev);
+                    }
                 }
             }
             event_types::MULTIPLE_TOUCH_EVENT => {
-                if let Ok(ev) = MultipleTouchEvent::decode(em.contents.as_slice()) {
-                    self.input.handle_touch(&ev);
+                if !self.pch_requested_by_pc {
+                    if let Ok(ev) = MultipleTouchEvent::decode(em.contents.as_slice()) {
+                        self.input.handle_touch(&ev);
+                    }
                 }
             }
             event_types::INPUT_DEVICE_EVENT => {
-                if let Ok(ev) = InputDeviceEvent::decode(em.contents.as_slice()) {
-                    self.input.handle_input_device(&ev);
+                if !self.pch_requested_by_pc {
+                    if let Ok(ev) = InputDeviceEvent::decode(em.contents.as_slice()) {
+                        self.input.handle_input_device(&ev);
+                    }
+                }
+            }
+            event_types::XR_SHELL_INPUT_BUTTON => {
+                if let Ok(ev) = XrShellInputButtonEvent::decode(em.contents.as_slice()) {
+                    debug!(
+                        source_type = ev.source_type,
+                        button_id = ev.button_id,
+                        active = ev.active,
+                        "HMD XRShellInputButtonEvent"
+                    );
+                    if self.pch_requested_by_pc && ev.source_type == 99 && !ev.active {
+                        // HMD PSSDisplayRepository `inDisplayRegion false`: cursor left all PC display windows.
+                        self.pch_left_pc_window = true;
+                    }
                 }
             }
             event_types::CLIPBOARD_UPDATE => {
@@ -1830,12 +2297,30 @@ impl PeerSession {
             }
 
             // ======================== VR / STEAMVR / OPENXR ========================
+            event_types::OPERATE_GAME_ENV_CHECK => {
+                let op = OperateGameEnvCheckEvent::decode(em.contents.as_slice())
+                    .map(|e| e.operation)
+                    .unwrap_or(0);
+                info!(operation = op, "OperateGameEnvCheckEvent -> reporting game environment ready (OK)");
+                let ev = UpdateGameEnvStateEvent {
+                    result: ok_result(),
+                };
+                self.send_switch_notify(event_types::UPDATE_GAME_ENV_STATE, &ev)
+                    .await?;
+            }
             event_types::GET_STEAMVR_STATE_REQ => {
                 let req = GetSteamVrStateRequest::decode(em.contents.as_slice())?;
+                let driver_connected = self
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.read().ok().map(|g| g.steamvr_driver_connected))
+                    .unwrap_or(false);
                 let state = if self.active_vr.is_some() {
                     SteamVrState::KSteamVrStateStreaming
-                } else {
+                } else if driver_connected {
                     SteamVrState::KSteamVrStateConnected
+                } else {
+                    SteamVrState::KSteamVrStateInstalled
                 };
                 let resp = GetSteamVrStateResponse {
                     request_id: req.request_id,
@@ -1852,7 +2337,12 @@ impl PeerSession {
             }
             event_types::LAUNCH_STEAMVR_REQ => {
                 let req = LaunchSteamVrRequest::decode(em.contents.as_slice())?;
-                info!("LaunchSteamVRRequest -> Linux VR backend ready");
+                let driver_connected = self
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.read().ok().map(|g| g.steamvr_driver_connected))
+                    .unwrap_or(false);
+                info!(driver_connected, "LaunchSteamVRRequest -> launching/connecting Linux SteamVR");
                 let resp = LaunchSteamVrResponse {
                     request_id: req.request_id,
                     result: ok_result(),
@@ -1864,6 +2354,24 @@ impl PeerSession {
                     &resp,
                 )
                 .await?;
+                if driver_connected {
+                    let ev = UpdateSteamVrStateEvent {
+                        steamvr_state: SteamVrState::KSteamVrStateConnected as i32,
+                    };
+                    let _ = self
+                        .send_switch_notify(event_types::UPDATE_STEAMVR_STATE, &ev)
+                        .await;
+                } else {
+                    // Launch SteamVR on Linux in the background; when `driver_pico_linux.so`
+                    // connects to `vr-bridge.sock`, `SteamVrDriverStateChanged(true)` will push
+                    // `UpdateSteamVRStateEvent(Connected)` to the headset automatically.
+                    let _ = std::process::Command::new("steam")
+                        .arg("steam://rungameid/250820")
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
+                }
             }
             event_types::INITIALIZE_STEAMVR_DRIVER_REQ => {
                 let req = InitializeSteamVrDriverRequest::decode(em.contents.as_slice())?;
@@ -1972,6 +2480,14 @@ impl PeerSession {
                 )
                 .await?;
                 if resp.result.as_ref().map(|r| r.result_code == 0).unwrap_or(false) {
+                    let _ = self
+                        .send_switch_notify(
+                            event_types::UPDATE_STEAMVR_STATE,
+                            &UpdateSteamVrStateEvent {
+                                steamvr_state: SteamVrState::KSteamVrStateStreaming as i32,
+                            },
+                        )
+                        .await;
                     if self.cfg.asw_enabled && !self.cfg.dpvr_mode {
                         let _ = self
                             .send_switch_notify(
@@ -1999,6 +2515,27 @@ impl PeerSession {
                 let req = StopSteamVrStreamingRequest::decode(em.contents.as_slice())?;
                 info!("StopSteamVRStreamingRequest");
                 self.stop_vr_streaming();
+                if let Some(session_id) = self.desktop_session_id.clone() {
+                    let session_param = SessionParam {
+                        session_id,
+                        description: b"steamvr".to_vec(),
+                        connection_type: self.connection_type() as i32,
+                        audio_streams: self.active_audio_streams.clone(),
+                        video_streams: Vec::new(),
+                        event_streams: self.desktop_event_stream.iter().cloned().collect(),
+                        udp_probe: None,
+                    };
+                    let set_req = SetStreamingSessionParamRequest {
+                        request_id: Uuid::new_v4().to_string().into_bytes(),
+                        content_type: StreamingContentType::KStreamingContentUndef as i32,
+                        session_param: Some(session_param),
+                        config_json: self.cfg.default_config_json().into_bytes(),
+                        audio_config: Vec::new(),
+                    };
+                    let _ = self
+                        .send_switch_request(event_types::SET_STREAMING_SESSION_PARAM_REQ, &set_req)
+                        .await;
+                }
                 let resp = StopSteamVrStreamingResponse {
                     request_id: req.request_id,
                     result: ok_result(),
@@ -2010,6 +2547,24 @@ impl PeerSession {
                     &resp,
                 )
                 .await?;
+                let driver_connected = self
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.read().ok().map(|g| g.steamvr_driver_connected))
+                    .unwrap_or(false);
+                let next_state = if driver_connected {
+                    SteamVrState::KSteamVrStateConnected
+                } else {
+                    SteamVrState::KSteamVrStateInstalled
+                };
+                let _ = self
+                    .send_switch_notify(
+                        event_types::UPDATE_STEAMVR_STATE,
+                        &UpdateSteamVrStateEvent {
+                            steamvr_state: next_state as i32,
+                        },
+                    )
+                    .await;
             }
             event_types::CHANGE_FRAME_RATE => {
                 if let Ok(ev) = ChangeFrameRateEvent::decode(em.contents.as_slice()) {
@@ -2084,12 +2639,60 @@ impl PeerSession {
             }
             event_types::PCH_ACTIVE => {
                 if let Ok(ev) = PchActiveEvent::decode(em.contents.as_slice()) {
-                    if let Some(st) = &self.status {
-                        if let Ok(mut guard) = st.write() {
-                            guard.pch_active = ev.active;
+                    info!(
+                        active = ev.active,
+                        show_cursor = ev.show_cursor,
+                        pch_requested_by_pc = self.pch_requested_by_pc,
+                        "HMD PCHActiveEvent"
+                    );
+                    if ev.active {
+                        if self.pch_requested_by_pc {
+                            // Complete the official 3-way PCH handshake:
+                            // 1. PC -> HMD: PCHRequestEvent(active=true) -> HMD enters PREPARE
+                            // 2. HMD -> PC: PCHActiveEvent(active=true)
+                            // 3. PC -> HMD: PCHActiveEvent(active=true) -> HMD calls readyInputStreaming() -> ACTIVE!
+                            let confirm = PchActiveEvent {
+                                active: true,
+                                show_cursor: false,
+                            };
+                            let _ = self
+                                .send_switch_notify(event_types::PCH_ACTIVE, &confirm)
+                                .await;
+                            info!("confirmed PCH activation (PCHActiveEvent active=true -> HMD readyInputStreaming)");
+                            if let Some(st) = &self.status {
+                                if let Ok(mut guard) = st.write() {
+                                    guard.pch_active = true;
+                                }
+                            }
+                        } else {
+                            // HMD sent an unsolicited initial PREPARE on connect while cursor is still
+                            // on the PC desktop; reset HMD back to INACTIVE so the first edge-crossing
+                            // PCHRequestEvent(active=true) is accepted immediately.
+                            let reset_req = PchRequestEvent {
+                                cursor_screen_object_id: 1,
+                                mouse_position_x: 0.5,
+                                mouse_position_y: 0.5,
+                                active: false,
+                            };
+                            let _ = self
+                                .send_switch_notify(event_types::PCH_REQUEST, &reset_req)
+                                .await;
+                            debug!("reset unsolicited HMD PCH PREPARE state to INACTIVE");
+                        }
+                    } else {
+                        // HMD exited reverse control (e.g. cursor moved back onto a PC desktop window!)
+                        self.pch_requested_by_pc = false;
+                        self.pch_activated_at = None;
+                        self.pch_left_pc_window = false;
+                        if let Some(st) = &self.status {
+                            if let Ok(mut guard) = st.write() {
+                                guard.pch_active = false;
+                            }
+                        }
+                        if let Some(tx) = &self.tracking_cmd_tx {
+                            let _ = tx.send(TrackingControlCmd::ReleasePchCapture { cursor_pos: None });
                         }
                     }
-                    info!(active = ev.active, show_cursor = ev.show_cursor, "HMD PCHActiveEvent");
                 }
             }
             event_types::PCH_REQUEST => {
@@ -2114,8 +2717,114 @@ impl PeerSession {
                     info!(
                         content_type = resp.content_type,
                         result = ?resp.result,
+                        has_session_param = resp.session_param.is_some(),
                         "HMD SetStreamingSessionParamResponse"
                     );
+                    if let Some(sp) = resp.session_param {
+                        for vs in &sp.video_streams {
+                            if let Some(cc) = &vs.connection_config {
+                                let remote_ch = cc.channel as u8;
+                                let desc = String::from_utf8_lossy(&vs.description);
+                                let sid = String::from_utf8_lossy(&vs.stream_id);
+                                info!(
+                                    stream_id = %sid,
+                                    desc = %desc,
+                                    remote_ch,
+                                    dir = cc.direction,
+                                    "HMD remote VideoStream channel"
+                                );
+                                if remote_ch > 0 {
+                                    if let Some((tx_ch, kf_tx)) =
+                                        self.video_tx_channels.get(&vs.stream_id)
+                                    {
+                                        let prev = tx_ch.swap(remote_ch, Ordering::Relaxed);
+                                        if prev != remote_ch {
+                                            info!(
+                                                desc = %desc,
+                                                prev_ch = prev,
+                                                remote_ch,
+                                                "retargeted video sender to HMD remote channel + triggered IDR"
+                                            );
+                                            let _ = kf_tx.try_send(());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for aus in &sp.audio_streams {
+                            if let Some(cc) = &aus.connection_config {
+                                let remote_ch = cc.channel as u8;
+                                info!(
+                                    stream_id = %String::from_utf8_lossy(&aus.stream_id),
+                                    remote_ch,
+                                    dir = cc.direction,
+                                    "HMD remote AudioStream channel"
+                                );
+                                if remote_ch > 0 {
+                                    if let Some(tx_ch) = self.audio_tx_channels.get(&aus.stream_id)
+                                    {
+                                        let prev = tx_ch.swap(remote_ch, Ordering::Relaxed);
+                                        if prev != remote_ch {
+                                            info!(
+                                                prev_ch = prev,
+                                                remote_ch,
+                                                "retargeted audio sender to HMD remote channel"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for es in &sp.event_streams {
+                            if let Some(cc) = &es.connection_config {
+                                let remote_ch = cc.channel as u8;
+                                info!(
+                                    stream_id = %String::from_utf8_lossy(&es.stream_id),
+                                    remote_ch,
+                                    dir = cc.direction,
+                                    "HMD remote EventStream channel"
+                                );
+                                if remote_ch > 0 {
+                                    self.remote_event_channel = Some(remote_ch);
+                                }
+                                if remote_ch > 0
+                                    && (resp.content_type
+                                        == StreamingContentType::KStreamingContentSteamVrApp as i32
+                                        || resp.content_type
+                                            == StreamingContentType::KStreamingContentOpenXrApp
+                                                as i32)
+                                {
+                                    let prev = self.vr_event_channel;
+                                    self.vr_event_channel = Some(remote_ch);
+                                    if prev != Some(remote_ch) {
+                                        info!(
+                                            prev_ch = ?prev,
+                                            remote_ch,
+                                            "retargeted VR EventStream sender to HMD remote channel"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        if resp.content_type
+                            == StreamingContentType::KStreamingContentSteamVrApp as i32
+                            || resp.content_type
+                                == StreamingContentType::KStreamingContentOpenXrApp as i32
+                        {
+                            // Re-enable tracking once HMD confirms StreamingSessionDevice / OpenXR is active
+                            if self.cfg.enable_face_tracking {
+                                let _ = self
+                                    .send_face_tracking_state(true, self.cfg.face_tracking_mode)
+                                    .await;
+                            }
+                            if self.cfg.enable_eye_tracking {
+                                let _ = self.send_eye_tracking_state(true).await;
+                            }
+                            if self.cfg.enable_hand_tracking {
+                                let _ = self.send_hand_tracking_state(true).await;
+                            }
+                        }
+                    }
                 }
             }
             event_types::CHANGE_CONFIG => {
@@ -2174,12 +2883,8 @@ impl PeerSession {
             _ => return Ok(()),
         };
         let raw_etype = String::from_utf8_lossy(&em.event_type);
-        let etype = if raw_etype.contains('.') {
-            raw_etype.into_owned()
-        } else {
-            format!("ps_rpc.{raw_etype}")
-        };
-        match etype.as_str() {
+        let etype = raw_etype.rsplit('.').next().unwrap_or(raw_etype.as_ref());
+        match etype {
             event_types::DEVICE_POSE => {
                 if let Ok(ev) = DevicePoseEvent::decode(em.contents.as_slice()) {
                     self.vr_hub.on_device_pose(&ev);
@@ -2241,19 +2946,32 @@ impl PeerSession {
         &mut self,
         requested: &[DisplayStreamingParam],
     ) -> anyhow::Result<Vec<DisplayStreamingParam>> {
-        self.stop_desktop_streaming();
         let mut owned_channels = Vec::new();
-        let mut video_streams = Vec::new();
         let mut applied_params = Vec::new();
+        let mut new_video_streams: Vec<(String, VideoStream)> = Vec::new();
 
         struct PendingDesktopStream {
             display_id: String,
+            stream_id: Vec<u8>,
             vch: u8,
-            pw_node_id: Option<u32>,
+            tx_ch: Arc<AtomicU8>,
+            kf_tx: mpsc::Sender<()>,
             enc_cfg: VideoEncoderConfig,
             kf_rx: mpsc::Receiver<()>,
         }
         let mut pending_videos: Vec<PendingDesktopStream> = Vec::new();
+
+        // On Wayland, trigger physical monitor ScreenCast portal in the background if not already
+        // pre-warmed at server startup. NEVER await the user's KDE dialog inside PeerSession::run(),
+        // or KeepAliveReq replies will stall and the headset will drop the TCP link!
+        let use_wayland_portal = matches!(
+            self.cfg.capture_source,
+            CaptureSource::Auto | CaptureSource::PipeWire
+        ) && std::env::var("WAYLAND_DISPLAY").is_ok();
+        if use_wayland_portal {
+            self.vdisp_mgr
+                .ensure_physical_monitors_bg(self.displays.clone());
+        }
 
         let params: Vec<DisplayStreamingParam> = if requested.is_empty() {
             vec![DisplayStreamingParam {
@@ -2261,7 +2979,7 @@ impl PeerSession {
                     .displays
                     .first()
                     .map(|d| d.display_id.clone())
-                    .unwrap_or_else(|| "display-0".to_string()),
+                    .unwrap_or_else(|| "1".to_string()),
                 resolution: Some(Resolution {
                     width: 1920.0,
                     height: 1080.0,
@@ -2279,6 +2997,19 @@ impl PeerSession {
 
         let conn_type = self.connection_type() as i32;
 
+        // Only replace displays explicitly re-requested; keep other active displays running!
+        for p in &params {
+            if let Some(prev) = self.active_desktop.remove(&p.display_id) {
+                let _ = prev.stop_tx.send(true);
+                for ch in prev.channels {
+                    self.channel_roles.remove(&ch);
+                }
+            }
+            if let Some(old_vs) = self.desktop_video_streams.remove(&p.display_id) {
+                self.video_tx_channels.remove(&old_vs.stream_id);
+            }
+        }
+
         for p in &params {
             let vch = match self.alloc_channel() {
                 Ok(ch) => ch,
@@ -2291,35 +3022,56 @@ impl PeerSession {
             };
             owned_channels.push(vch);
             let (kf_tx, kf_rx) = mpsc::channel(8);
-            self.channel_roles
-                .insert(vch, ChannelRole::VideoKeyframeFeedback { keyframe_tx: kf_tx });
+            self.channel_roles.insert(
+                vch,
+                ChannelRole::VideoKeyframeFeedback {
+                    keyframe_tx: kf_tx.clone(),
+                },
+            );
 
-            let width = p
+            // Aspect-preserving clamp to <= 4096 (and never upscale above actual PipeWire capture
+            // resolution, which wastes GPU/CPU bandwidth and adds latency with zero detail gain).
+            let (req_w, req_h) = p
                 .resolution
                 .as_ref()
-                .filter(|r| r.width.is_finite())
-                .map(|r| (r.width.clamp(320.0, 4096.0) as u32) & !1)
-                .unwrap_or(1920);
-            let height = p
-                .resolution
-                .as_ref()
-                .filter(|r| r.height.is_finite())
-                .map(|r| (r.height.clamp(240.0, 4096.0) as u32) & !1)
-                .unwrap_or(1080);
-            let fps = if p.frame_rate > 0 {
+                .filter(|r| r.width.is_finite() && r.height.is_finite() && r.width > 0.0 && r.height > 0.0)
+                .map(|r| (r.width as f64, r.height as f64))
+                .unwrap_or((1920.0, 1080.0));
+            let (width, height) = if let Some((cw, ch)) =
+                self.vdisp_mgr.pipewire_capture_size(&p.display_id).await
+            {
+                (cw.clamp(320, 4096) & !1, ch.clamp(240, 4096) & !1)
+            } else {
+                let max_dim = 4096.0_f64;
+                let downscale = if req_w > max_dim || req_h > max_dim {
+                    (max_dim / req_w).min(max_dim / req_h)
+                } else {
+                    1.0
+                };
+                (
+                    ((req_w * downscale).round().clamp(320.0, max_dim) as u32) & !1,
+                    ((req_h * downscale).round().clamp(240.0, max_dim) as u32) & !1,
+                )
+            };
+            // `DisplayStreamingParam.frame_rate` may be in millihertz (e.g. 240000, 160006, 60000)
+            let fps = if p.frame_rate > 1000 {
+                ((p.frame_rate as u32 + 500) / 1000).clamp(15, 144)
+            } else if p.frame_rate > 0 {
                 (p.frame_rate as u32).clamp(15, 144)
             } else {
                 self.cfg.desktop_fps.clamp(15, 144)
             };
+            // Cap per-display desktop bitrate at 60 Mbps (headset sends 204800 as max ceiling;
+            // saturating Wi-Fi TCP with 150 Mbps x 2 displays causes queueing latency).
             let bitrate = if p.bitrate_kbps > 0 {
-                (p.bitrate_kbps as u32).clamp(1_000, 150_000)
+                (p.bitrate_kbps as u32).clamp(4_000, 60_000)
             } else {
-                self.cfg.desktop_bitrate_kbps.clamp(1_000, 150_000)
+                self.cfg.desktop_bitrate_kbps.clamp(4_000, 60_000)
             };
 
-            let stream_id = Uuid::new_v4().to_string();
-            video_streams.push(VideoStream {
-                stream_id: stream_id.into_bytes(),
+            let stream_id = Uuid::new_v4().to_string().into_bytes();
+            let vs = VideoStream {
+                stream_id: stream_id.clone(),
                 description: p.display_id.as_bytes().to_vec(),
                 video_codec_config: Some(VideoCodecConfig {
                     video_codec_type: self.cfg.codec as i32,
@@ -2349,7 +3101,8 @@ impl PeerSession {
                 alpha_extension: false,
                 depth_layout_mode: 0,
                 alpha_transmission_mode: 0,
-            });
+            };
+            new_video_streams.push((p.display_id.clone(), vs));
 
             let enc_cfg = VideoEncoderConfig {
                 width,
@@ -2361,38 +3114,94 @@ impl PeerSession {
                 gop: fps,
                 bit_depth_10: false,
             };
-            let pw_node_id = self.vdisp_mgr.pipewire_node_id(&p.display_id).await;
             pending_videos.push(PendingDesktopStream {
                 display_id: p.display_id.clone(),
+                stream_id,
                 vch,
-                pw_node_id,
+                tx_ch: Arc::new(AtomicU8::new(vch)),
+                kf_tx,
                 enc_cfg,
                 kf_rx,
             });
 
             let mut ap = p.clone();
+            ap.resolution = Some(Resolution {
+                width: width as f32,
+                height: height as f32,
+                scale: 1.0,
+            });
             ap.reason = ok_result();
             applied_params.push(ap);
         }
 
-        // Allocate audio channels (replacing any prior audio stream to prevent duplicate pw-cat)
-        let pending_audio = match self.prepare_audio_streams() {
-            Ok(a) => a,
-            Err(e) => {
-                for ch in owned_channels {
-                    self.channel_roles.remove(&ch);
+        // Reuse existing audio streams if already active (multi-display StartDisplayStreamingRequest!)
+        let (pending_audio, audio_streams_for_param) = if !self.active_audio_streams.is_empty() {
+            (None, self.active_audio_streams.clone())
+        } else {
+            let a = match self.prepare_audio_streams() {
+                Ok(a) => a,
+                Err(e) => {
+                    for ch in owned_channels {
+                        self.channel_roles.remove(&ch);
+                    }
+                    return Err(e);
                 }
-                return Err(e);
-            }
+            };
+            let streams = a.streams.clone();
+            (Some(a), streams)
         };
 
+        // Allocate (or reuse) desktop EventStream — PICO headsets require `event_streams.len() == 1`
+        let (desktop_event_stream, newly_allocated_dev_ch) =
+            if let Some(es) = self.desktop_event_stream.clone() {
+                (es, None)
+            } else {
+                let ch = match self.alloc_channel() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        for c in owned_channels {
+                            self.channel_roles.remove(&c);
+                        }
+                        if let Some(pa) = &pending_audio {
+                            self.rollback_pending_audio(pa);
+                        }
+                        return Err(e);
+                    }
+                };
+                self.channel_roles.insert(ch, ChannelRole::VrEventStream);
+                self.desktop_event_channel = Some(ch);
+                let es = EventStream {
+                    stream_id: Uuid::new_v4().to_string().into_bytes(),
+                    connection_config: Some(ConnectionConfig {
+                        connection_type: conn_type,
+                        addr: Vec::new(),
+                        port: 0,
+                        direction: Direction::KSendAndReceive as i32,
+                        channel: ch as u32,
+                    }),
+                };
+                (es, Some(ch))
+            };
+
+        let session_id = self
+            .desktop_session_id
+            .get_or_insert_with(|| Uuid::new_v4().to_string().into_bytes())
+            .clone();
+
+        // Build complete active desktop VideoStream list (existing + newly requested displays)
+        let mut all_video_streams: Vec<VideoStream> =
+            self.desktop_video_streams.values().cloned().collect();
+        for (_, vs) in &new_video_streams {
+            all_video_streams.push(vs.clone());
+        }
+
         let session_param = SessionParam {
-            session_id: Uuid::new_v4().to_string().into_bytes(),
+            session_id,
             description: b"desktop".to_vec(),
             connection_type: conn_type,
-            audio_streams: pending_audio.streams.clone(),
-            video_streams,
-            event_streams: Vec::new(),
+            audio_streams: audio_streams_for_param,
+            video_streams: all_video_streams,
+            event_streams: vec![desktop_event_stream.clone()],
             // Deferred: companion UdpProbeSession + dynamic encoder bitrate ABR not yet implemented.
             udp_probe: None,
         };
@@ -2411,19 +3220,32 @@ impl PeerSession {
             for ch in owned_channels {
                 self.channel_roles.remove(&ch);
             }
-            self.rollback_pending_audio(&pending_audio);
+            if let Some(dev_ch) = newly_allocated_dev_ch {
+                self.channel_roles.remove(&dev_ch);
+                self.desktop_event_channel = None;
+            }
+            if let Some(pa) = &pending_audio {
+                self.rollback_pending_audio(pa);
+            }
             return Err(e);
         }
 
-        // Only spawn video & audio pipelines after SetStreamingSessionParamRequest succeeds
+        self.desktop_event_stream = Some(desktop_event_stream);
+        for (disp_id, vs) in new_video_streams {
+            self.desktop_video_streams.insert(disp_id, vs);
+        }
+
+        // Spawn video & audio pipelines after SetStreamingSessionParamRequest succeeds
         for pv in pending_videos {
+            self.video_tx_channels
+                .insert(pv.stream_id, (Arc::clone(&pv.tx_ch), pv.kf_tx));
             let (d_stop_tx, d_stop_rx) = watch::channel(false);
             spawn_desktop_video_streamer(
                 pv.display_id.clone(),
-                pv.vch,
+                pv.tx_ch,
                 self.cfg.package_type,
                 self.cfg.capture_source,
-                pv.pw_node_id,
+                self.vdisp_mgr.clone(),
                 pv.enc_cfg,
                 self.sender.clone(),
                 pv.kf_rx,
@@ -2442,7 +3264,9 @@ impl PeerSession {
                 }
             }
         }
-        self.activate_pending_audio(pending_audio);
+        if let Some(pa) = pending_audio {
+            self.activate_pending_audio(pa);
+        }
 
         self.app_connected = true;
         self.update_connected_status();
@@ -2459,22 +3283,42 @@ impl PeerSession {
         let mut owned_channels = Vec::new();
         let conn_type = self.connection_type() as i32;
 
-        // Allocate VR EventStream channel for 6DoF poses, controller buttons, FOV/IPD, face/eye tracking & haptics
-        let ev_ch = self.alloc_channel()?;
-        owned_channels.push(ev_ch);
-        self.vr_event_channel = Some(ev_ch);
-        self.channel_roles
-            .insert(ev_ch, ChannelRole::VrEventStream);
-        let event_streams = vec![EventStream {
-            stream_id: Uuid::new_v4().to_string().into_bytes(),
-            connection_config: Some(ConnectionConfig {
-                connection_type: conn_type,
-                addr: Vec::new(),
-                port: 0,
-                direction: Direction::KSendAndReceive as i32,
-                channel: ev_ch as u32,
-            }),
-        }];
+        // Reuse persistent EventStream across Desktop <-> Undef <-> SteamVR transitions!
+        // HMD StreamingSessionDevice::RebuildEventStreamParam() returns early when it already
+        // has 1 local EventStream; changing stream_id later causes BindEventStream() to fail
+        // with error 268436501 ("Invalid Stream ID").
+        let (event_stream, newly_allocated_ev_ch) =
+            if let Some(es) = self.desktop_event_stream.clone() {
+                let local_ch = es
+                    .connection_config
+                    .as_ref()
+                    .map(|c| c.channel as u8)
+                    .unwrap_or(0);
+                self.vr_event_channel = self.remote_event_channel.or(Some(local_ch));
+                (es, None)
+            } else {
+                let ev_ch = self.alloc_channel()?;
+                self.channel_roles
+                    .insert(ev_ch, ChannelRole::VrEventStream);
+                self.desktop_event_channel = Some(ev_ch);
+                self.vr_event_channel = self.remote_event_channel.or(Some(ev_ch));
+                let es = EventStream {
+                    stream_id: Uuid::new_v4().to_string().into_bytes(),
+                    connection_config: Some(ConnectionConfig {
+                        connection_type: conn_type,
+                        addr: Vec::new(),
+                        port: 0,
+                        direction: Direction::KSendAndReceive as i32,
+                        channel: ev_ch as u32,
+                    }),
+                };
+                (es, Some(ev_ch))
+            };
+        let event_streams = vec![event_stream.clone()];
+        let session_id = self
+            .desktop_session_id
+            .get_or_insert_with(|| Uuid::new_v4().to_string().into_bytes())
+            .clone();
 
         // Official PICO DP-VR Direct Mode: zero video streams over USB/LAN!
         // Video travels directly over DisplayPort 1.4+DSC (5176x2804@90Hz) inside driver_pico_linux.so.
@@ -2495,22 +3339,34 @@ impl PeerSession {
                 self.cfg.dpvr_rotation,
             );
 
-            let pending_audio = match self.prepare_audio_streams() {
-                Ok(a) => a,
-                Err(e) => {
-                    self.vr_event_channel = None;
-                    for ch in owned_channels {
-                        self.channel_roles.remove(&ch);
+            let (pending_audio, audio_streams_for_param) = if !self.active_audio_streams.is_empty()
+            {
+                (None, self.active_audio_streams.clone())
+            } else {
+                match self.prepare_audio_streams() {
+                    Ok(a) => {
+                        let streams = a.streams.clone();
+                        (Some(a), streams)
                     }
-                    return Err(e);
+                    Err(e) => {
+                        self.vr_event_channel = None;
+                        if let Some(ch) = newly_allocated_ev_ch {
+                            self.channel_roles.remove(&ch);
+                            self.desktop_event_channel = None;
+                        }
+                        for ch in owned_channels {
+                            self.channel_roles.remove(&ch);
+                        }
+                        return Err(e);
+                    }
                 }
             };
 
             let session_param = SessionParam {
-                session_id: Uuid::new_v4().to_string().into_bytes(),
+                session_id,
                 description: b"steamvr".to_vec(),
                 connection_type: conn_type,
-                audio_streams: pending_audio.streams.clone(),
+                audio_streams: audio_streams_for_param,
                 video_streams: Vec::new(), // DP session must not negotiate video streams
                 event_streams,
                 udp_probe: None,
@@ -2528,14 +3384,23 @@ impl PeerSession {
                 .await
             {
                 self.vr_event_channel = None;
+                if let Some(ch) = newly_allocated_ev_ch {
+                    self.channel_roles.remove(&ch);
+                    self.desktop_event_channel = None;
+                }
                 for ch in owned_channels {
                     self.channel_roles.remove(&ch);
                 }
-                self.rollback_pending_audio(&pending_audio);
+                if let Some(pa) = &pending_audio {
+                    self.rollback_pending_audio(pa);
+                }
                 return Err(e);
             }
 
-            self.activate_pending_audio(pending_audio);
+            self.desktop_event_stream = Some(event_stream);
+            if let Some(pa) = pending_audio {
+                self.activate_pending_audio(pa);
+            }
             self.active_vr = Some(ActiveStreamGroup {
                 stop_tx,
                 channels: owned_channels,
@@ -2598,7 +3463,7 @@ impl PeerSession {
         self.channel_roles.insert(
             left_ch,
             ChannelRole::VideoKeyframeFeedback {
-                keyframe_tx: left_kf_tx,
+                keyframe_tx: left_kf_tx.clone(),
             },
         );
 
@@ -2617,35 +3482,72 @@ impl PeerSession {
         self.channel_roles.insert(
             right_ch,
             ChannelRole::VideoKeyframeFeedback {
-                keyframe_tx: right_kf_tx,
+                keyframe_tx: right_kf_tx.clone(),
             },
         );
 
-        // H.264/AVC hardware encoders cap at 4096x4096; preserve full SteamVR render_width/height
-        // while proportionally capping the encoded stream dimensions when codec is H.264.
-        let (enc_w, enc_h) = if self.cfg.codec == VideoCodecType::KH264
-            && (self.vr_driver_width > 4096 || self.vr_driver_height > 4096)
-        {
-            let max_dim = self.vr_driver_width.max(self.vr_driver_height) as f64;
-            let scale = 4096.0 / max_dim;
-            let w = ((self.vr_driver_width as f64 * scale).floor() as u32).clamp(320, 4096) & !1;
-            let h = ((self.vr_driver_height as f64 * scale).floor() as u32).clamp(320, 4096) & !1;
-            warn!(
-                render_w = self.vr_driver_width,
-                render_h = self.vr_driver_height,
-                enc_w = w,
-                enc_h = h,
-                "H.264 codec capped encode resolution to 4096 max (switch to H.265/AV1 for 4320+/5184+)"
-            );
-            (w, h)
-        } else {
-            (self.vr_driver_width, self.vr_driver_height)
+        // Official PICO Connect ET-AADT streaming resolution (`AADTProcessorHelper::CalculateAADTResolution`
+        // + `AlignValue(..., 64)`), matching `driver_pico_linux.cpp` `CalcStreamAadtDim`:
+        //   - render_w < 3000:  enc = align64(render / 2)       (e.g. 2592 -> 1280)
+        //   - render_w >= 3000: enc = align64(render * 5 / 12)  (e.g. 3840 -> 1600, 4320 -> 1792)
+        // HMD `AADTModuleGLES` (`PipeConfig[0] = 4`) checks `render_width >= 3000` for `large_size_et_aadt`
+        // and expands the encoded `effective_width` back to `render_width` with 1:1 foveal sharpness.
+        let render_w = self.vr_driver_width.clamp(320, 8192) & !1;
+        let render_h = self.vr_driver_height.clamp(320, 8192) & !1;
+        let aadt_large = render_w >= 3000;
+        let calc_aadt = |dim: u32| -> u32 {
+            let raw = if aadt_large {
+                (dim * 5) / 12
+            } else {
+                dim / 2
+            };
+            ((raw + 31) & !63).max(320)
         };
+        let (enc_w, enc_h) = (calc_aadt(render_w), calc_aadt(render_h));
+        self.vr_driver_width = render_w;
+        self.vr_driver_height = render_h;
+        self.vr_hub.set_render_resolution(render_w, render_h);
+        let enc_codec_id = match self.cfg.codec {
+            VideoCodecType::KH264 => 1u32,
+            VideoCodecType::KH265 => 2u32,
+            VideoCodecType::KAv1 => 3u32,
+            _ => 2u32,
+        };
+        let use_direct_nvenc = matches!(
+            self.cfg.encoder_backend,
+            EncoderBackend::Auto | EncoderBackend::Nvenc
+        );
+        self.vr_hub.set_stream_encoder(
+            if use_direct_nvenc { enc_codec_id } else { 4 },
+            per_eye_bitrate,
+        );
+        self.vr_hub.request_vr_keyframe();
+        info!(
+            render_w,
+            render_h,
+            enc_w,
+            enc_h,
+            aadt_large,
+            codec = ?self.cfg.codec,
+            per_eye_bitrate_kbps = per_eye_bitrate,
+            direct_nvenc = use_direct_nvenc,
+            "negotiating ET-AADT VR stereo streams"
+        );
+
+        // HMD VideoRenderOpenXR strictly validates SteamVR video stream_ids as "left_eye" & "right_eye";
+        // random UUIDs cause SetStreamingSessionParamResponse error 268436501 ("Invalid Stream ID").
+        let left_stream_id = b"left_eye".to_vec();
+        let right_stream_id = b"right_eye".to_vec();
+        let left_tx_ch = Arc::new(AtomicU8::new(left_ch));
+        let right_tx_ch = Arc::new(AtomicU8::new(right_ch));
 
         let mut video_streams = Vec::with_capacity(2);
-        for (eye_name, vch) in [("left_eye", left_ch), ("right_eye", right_ch)] {
+        for (eye_name, vch, stream_id) in [
+            ("left_eye", left_ch, left_stream_id.clone()),
+            ("right_eye", right_ch, right_stream_id.clone()),
+        ] {
             video_streams.push(VideoStream {
-                stream_id: Uuid::new_v4().to_string().into_bytes(),
+                stream_id,
                 description: eye_name.as_bytes().to_vec(),
                 video_codec_config: Some(VideoCodecConfig {
                     video_codec_type: self.cfg.codec as i32,
@@ -2678,22 +3580,33 @@ impl PeerSession {
             });
         }
 
-        let pending_audio = match self.prepare_audio_streams() {
-            Ok(a) => a,
-            Err(e) => {
-                self.vr_event_channel = None;
-                for ch in owned_channels {
-                    self.channel_roles.remove(&ch);
+        let (pending_audio, audio_streams_for_param) = if !self.active_audio_streams.is_empty() {
+            (None, self.active_audio_streams.clone())
+        } else {
+            match self.prepare_audio_streams() {
+                Ok(a) => {
+                    let streams = a.streams.clone();
+                    (Some(a), streams)
                 }
-                return Err(e);
+                Err(e) => {
+                    self.vr_event_channel = None;
+                    if let Some(ch) = newly_allocated_ev_ch {
+                        self.channel_roles.remove(&ch);
+                        self.desktop_event_channel = None;
+                    }
+                    for ch in owned_channels {
+                        self.channel_roles.remove(&ch);
+                    }
+                    return Err(e);
+                }
             }
         };
 
         let session_param = SessionParam {
-            session_id: Uuid::new_v4().to_string().into_bytes(),
+            session_id,
             description: b"steamvr".to_vec(),
             connection_type: conn_type,
-            audio_streams: pending_audio.streams.clone(),
+            audio_streams: audio_streams_for_param,
             video_streams,
             event_streams,
             // Deferred: companion UdpProbeSession + dynamic encoder bitrate ABR not yet implemented.
@@ -2712,12 +3625,32 @@ impl PeerSession {
             .await
         {
             self.vr_event_channel = None;
+            if let Some(ch) = newly_allocated_ev_ch {
+                self.channel_roles.remove(&ch);
+                self.desktop_event_channel = None;
+            }
             for ch in owned_channels {
                 self.channel_roles.remove(&ch);
             }
-            self.rollback_pending_audio(&pending_audio);
+            if let Some(pa) = &pending_audio {
+                self.rollback_pending_audio(pa);
+            }
             return Err(e);
         }
+
+        self.desktop_event_stream = Some(event_stream);
+
+        // Register VR eye stream_ids so SetStreamingSessionParamResponse retargets both eyes
+        // to the HMD's allocated remote channels and triggers an immediate IDR!
+        self.video_tx_channels.insert(
+            left_stream_id.clone(),
+            (Arc::clone(&left_tx_ch), left_kf_tx),
+        );
+        self.video_tx_channels.insert(
+            right_stream_id.clone(),
+            (Arc::clone(&right_tx_ch), right_kf_tx),
+        );
+        self.vr_video_stream_ids = vec![left_stream_id, right_stream_id];
 
         // Only spawn encoders & audio after SetStreamingSessionParamRequest is transmitted
         let per_eye_enc_cfg = VideoEncoderConfig {
@@ -2731,8 +3664,8 @@ impl PeerSession {
             bit_depth_10: is_10bit,
         };
         spawn_vr_stereo_streamer(
-            left_ch,
-            right_ch,
+            left_tx_ch,
+            right_tx_ch,
             self.cfg.package_type,
             self.cfg.vr_frame_source,
             per_eye_enc_cfg,
@@ -2742,7 +3675,9 @@ impl PeerSession {
             right_kf_rx,
             stop_rx.clone(),
         );
-        self.activate_pending_audio(pending_audio);
+        if let Some(pa) = pending_audio {
+            self.activate_pending_audio(pa);
+        }
 
         self.active_vr = Some(ActiveStreamGroup {
             stop_tx,
@@ -2838,7 +3773,13 @@ impl PeerSession {
 
     fn activate_pending_audio(&mut self, pending: PendingAudioStreams) {
         let (stop_tx, stop_rx) = watch::channel(false);
-        spawn_audio_sender(self.sender.clone(), pending.spk_ch, stop_rx.clone());
+        let spk_tx_ch = Arc::new(AtomicU8::new(pending.spk_ch));
+        if let Some(spk_stream) = pending.streams.first() {
+            self.audio_tx_channels
+                .insert(spk_stream.stream_id.clone(), Arc::clone(&spk_tx_ch));
+        }
+        self.active_audio_streams = pending.streams;
+        spawn_audio_sender(self.sender.clone(), spk_tx_ch, stop_rx.clone());
         spawn_audio_receiver(pending.mic_rx, stop_rx);
         self.active_audio = Some(ActiveStreamGroup {
             stop_tx,
@@ -2847,6 +3788,9 @@ impl PeerSession {
     }
 
     fn stop_audio_streams(&mut self) {
+        for s in self.active_audio_streams.drain(..) {
+            self.audio_tx_channels.remove(&s.stream_id);
+        }
         if let Some(grp) = self.active_audio.take() {
             let _ = grp.stop_tx.send(true);
             for ch in grp.channels {
@@ -2855,28 +3799,54 @@ impl PeerSession {
         }
     }
 
-    fn stop_desktop_displays(&mut self, display_ids: &[String]) {
+    /// Stop requested desktop video stream(s) (or all desktop video streams if `display_ids` is
+    /// `None`) while preserving the desktop `session_id`, `audio_streams`, and `event_stream` so
+    /// subsequent `StartDisplayStreamingRequest` calls within the same headset connection never
+    /// fail with `268436501: Invalid Stream ID`.
+    fn stop_desktop_video_only(&mut self, display_ids: Option<&[String]>) {
         let mut stopped_any = false;
-        for id in display_ids {
-            if let Some(grp) = self.active_desktop.remove(id) {
-                let _ = grp.stop_tx.send(true);
-                for ch in grp.channels {
-                    self.channel_roles.remove(&ch);
+        match display_ids {
+            Some(ids) => {
+                for id in ids {
+                    if let Some(vs) = self.desktop_video_streams.remove(id) {
+                        self.video_tx_channels.remove(&vs.stream_id);
+                    }
+                    if let Some(grp) = self.active_desktop.remove(id) {
+                        let _ = grp.stop_tx.send(true);
+                        for ch in grp.channels {
+                            self.channel_roles.remove(&ch);
+                        }
+                        stopped_any = true;
+                    }
                 }
-                stopped_any = true;
+            }
+            None => {
+                for (_, vs) in self.desktop_video_streams.drain() {
+                    self.video_tx_channels.remove(&vs.stream_id);
+                }
+                for (_, grp) in self.active_desktop.drain() {
+                    let _ = grp.stop_tx.send(true);
+                    for ch in grp.channels {
+                        self.channel_roles.remove(&ch);
+                    }
+                    stopped_any = true;
+                }
             }
         }
-        if stopped_any {
-            if self.active_desktop.is_empty() && self.active_vr.is_none() {
-                self.stop_audio_streams();
-            }
-            if self.app_connected {
-                self.update_connected_status();
-            }
+        if stopped_any && self.app_connected {
+            self.update_connected_status();
         }
     }
 
     fn stop_desktop_streaming(&mut self) {
+        if let Some(ch) = self.desktop_event_channel.take() {
+            self.channel_roles.remove(&ch);
+        }
+        self.desktop_event_stream = None;
+        self.desktop_session_id = None;
+        for (_, vs) in self.desktop_video_streams.drain() {
+            self.video_tx_channels.remove(&vs.stream_id);
+        }
         if !self.active_desktop.is_empty() {
             for (_, grp) in self.active_desktop.drain() {
                 let _ = grp.stop_tx.send(true);
@@ -2895,6 +3865,10 @@ impl PeerSession {
 
     fn stop_vr_streaming(&mut self) {
         self.vr_event_channel = None;
+        for sid in self.vr_video_stream_ids.drain(..) {
+            self.video_tx_channels.remove(&sid);
+        }
+        self.vr_hub.set_stream_encoder(0, 0);
         self.vr_hub.reset_tracking_inputs();
         if let Some(grp) = self.active_vr.take() {
             let _ = grp.stop_tx.send(true);

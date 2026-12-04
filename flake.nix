@@ -35,6 +35,13 @@
             procps
             gst_all_1.gstreamer
           ];
+          gstPluginPath = lib.makeSearchPath "lib/gstreamer-1.0" (with pkgs'; [
+            pipewire
+            gst_all_1.gstreamer
+            gst_all_1.gst-plugins-base
+            gst_all_1.gst-plugins-good
+            gst_all_1.gst-plugins-bad
+          ]);
           desktopItem = pkgs'.makeDesktopItem {
             name = "pico-connect-gui";
             desktopName = "PICO Connect Linux";
@@ -101,6 +108,7 @@
               wrapProgram "$out/bin/$bin" \
                 --set PICO_CONNECT_DRIVER_DIR "$out/share/pico-connect-linux" \
                 --set PICO_CONNECT_CJK_FONT "${pkgs'.wqy_microhei}/share/fonts/truetype/wqy-microhei.ttc" \
+                --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : "${gstPluginPath}" \
                 --prefix LD_LIBRARY_PATH : "/run/opengl-driver/lib:${lib.makeLibraryPath guiLibs}" \
                 --prefix PATH : "${lib.makeBinPath runtimeBins}"
             done

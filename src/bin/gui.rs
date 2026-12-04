@@ -143,7 +143,7 @@ impl PicoGuiApp {
             manual_ip_input: "192.168.1.100:54321".to_string(),
             displays_edit,
             displays_rev,
-            pch_edge: PchEdge::Right,
+            pch_edge: PchEdge::All,
             pch_portal: None,
             pch_pad_active: false,
             pch_last_pos: None,
@@ -1153,8 +1153,8 @@ impl PicoGuiApp {
             ui.label(
                 RichText::new(tr(
                     lang,
-                    "基于 KDE Plasma 原生 org.freedesktop.portal.InputCapture v2 + EIS：鼠标滑出所选桌面边缘即无缝切入 PICO 头显并转发全键盘+鼠标；滑回边缘或按 ScrollLock 返回桌面。",
-                    "Uses native org.freedesktop.portal.InputCapture v2 + EIS: slide past the chosen monitor edge to control the HMD with mouse & keyboard; slide back or press ScrollLock to return.",
+                    "基于 KDE Plasma 原生 org.freedesktop.portal.InputCapture v2 + EIS：鼠标滑出所选桌面边缘即无缝切入 PICO 头显并转发全键盘+鼠标；移回 PC 屏幕窗口或按 Ctrl+Alt+Esc 返回桌面。",
+                    "Uses native org.freedesktop.portal.InputCapture v2 + EIS: slide past the chosen monitor edge to control the HMD with mouse & keyboard; move back onto a PC window or press Ctrl+Alt+Esc to return.",
                 ))
                 .size(11.5)
                 .color(TEXT_MUTED),
@@ -1170,7 +1170,7 @@ impl PicoGuiApp {
                 egui::ComboBox::from_id_salt("pch_edge_cb")
                     .selected_text(edge_lbl(self.pch_edge))
                     .show_ui(ui, |ui| {
-                        for e in [PchEdge::Right, PchEdge::Left, PchEdge::Top, PchEdge::Bottom] {
+                        for e in [PchEdge::All, PchEdge::Right, PchEdge::Left, PchEdge::Top, PchEdge::Bottom] {
                             ui.selectable_value(&mut self.pch_edge, e, edge_lbl(e));
                         }
                     });
@@ -1461,7 +1461,17 @@ impl PicoGuiApp {
                         let st_arc = Arc::clone(&self.status);
                         let cmd_tx = h.tracking_cmd_tx.clone();
                         self.rt.spawn(async move {
-                            match mgr.create_virtual_display(1920, 1080, 60).await {
+                            if let Ok(mut g) = st_arc.write() {
+                                g.portal_dialog_active = true;
+                            }
+                            let _ = cmd_tx.send(TrackingControlCmd::ReleasePchCapture {
+                                cursor_pos: None,
+                            });
+                            let create_res = mgr.create_virtual_display(1920, 1080, 60).await;
+                            if let Ok(mut g) = st_arc.write() {
+                                g.portal_dialog_active = false;
+                            }
+                            match create_res {
                                 Ok((info, node_id)) => {
                                     let updated = {
                                         let mut g = st_arc.write().unwrap();
@@ -1621,8 +1631,6 @@ impl PicoGuiApp {
                     }
                 } else if let Some(h) = &self.handle {
                     if let Some(pos) = resp.hover_pos() {
-                        let norm_x = ((pos.x - pad_rect.left()) / pad_rect.width()).clamp(0.0, 1.0);
-                        let norm_y = ((pos.y - pad_rect.top()) / pad_rect.height()).clamp(0.0, 1.0);
                         let (dx, dy) = self
                             .pch_last_pos
                             .map(|p| (pos.x - p.x, pos.y - p.y))
@@ -1631,10 +1639,10 @@ impl PicoGuiApp {
                         if dx.abs() > 0.2 || dy.abs() > 0.2 {
                             h.send_pch_input(InputDeviceEvent {
                                 r#type: InputDeviceType::KInputDeviceMouse as i32,
-                                keycode: 0,
+                                keycode: 100,
                                 down: false,
                                 relative: Some(Vector { x: dx, y: dy, z: 0.0 }),
-                                absolute: Some(Vector { x: norm_x, y: norm_y, z: 0.0 }),
+                                absolute: None,
                             });
                         }
                     }
@@ -1642,9 +1650,9 @@ impl PicoGuiApp {
                     if resp.hovered() {
                         ui.input(|i| {
                             for (btn, code) in [
-                                (egui::PointerButton::Primary, 272i32),
-                                (egui::PointerButton::Secondary, 273i32),
-                                (egui::PointerButton::Middle, 274i32),
+                                (egui::PointerButton::Primary, 0i32),
+                                (egui::PointerButton::Secondary, 1i32),
+                                (egui::PointerButton::Middle, 2i32),
                             ] {
                                 if i.pointer.button_pressed(btn) {
                                     h.send_pch_input(InputDeviceEvent {
@@ -1668,12 +1676,12 @@ impl PicoGuiApp {
                             if i.raw_scroll_delta.y.abs() > 0.5 {
                                 h.send_pch_input(InputDeviceEvent {
                                     r#type: InputDeviceType::KInputDeviceMouse as i32,
-                                    keycode: 0,
+                                    keycode: 101,
                                     down: false,
                                     relative: Some(Vector {
                                         x: 0.0,
-                                        y: 0.0,
-                                        z: i.raw_scroll_delta.y,
+                                        y: i.raw_scroll_delta.y / 15.0,
+                                        z: 0.0,
                                     }),
                                     absolute: None,
                                 });
