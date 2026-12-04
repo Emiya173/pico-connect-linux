@@ -24,7 +24,7 @@ use crate::transport::usb::spawn_usb_watcher;
 use crate::vr::face_tracking::FaceTrackingMode;
 use crate::vr::session::VrTrackingHub;
 use crate::vr::steamvr_bridge::spawn_steamvr_driver_bridge;
-use crate::vr::steamvr_install::write_driver_display_config;
+use crate::vr::steamvr_install::write_driver_full_config;
 
 const MAX_LOG_LINES: usize = 250;
 
@@ -48,6 +48,17 @@ pub enum TrackingControlCmd {
     UpdateDisplayLayout(Vec<DisplayInfo>),
     /// Toggle whether HMD/GUI layout changes are also applied to Linux desktop (`kscreen-doctor`/`xrandr`)
     SetSyncLayoutToOs(bool),
+    /// Live sync VR resolution / refresh rate / DP-VR settings from GUI to active PeerSession(s)
+    UpdateVrConfig {
+        dpvr_mode: bool,
+        dpvr_clarity_mode: u32,
+        dpvr_rotation: u32,
+        dpvr_color_mode: String,
+        dpvr_gamma: f32,
+        vr_width: u32,
+        vr_height: u32,
+        vr_fps: u32,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -138,6 +149,7 @@ pub struct RuntimeHandle {
     pub tracking_cmd_tx: broadcast::Sender<TrackingControlCmd>,
     pub pch_input_tx: broadcast::Sender<InputDeviceEvent>,
     pub manual_connect_tx: mpsc::Sender<SocketAddr>,
+    live_cfg: Arc<RwLock<ServerConfig>>,
     stop_tx: watch::Sender<bool>,
 }
 
@@ -167,6 +179,37 @@ impl RuntimeHandle {
 
     pub fn send_tracking_cmd(&self, cmd: TrackingControlCmd) {
         let _ = self.tracking_cmd_tx.send(cmd);
+    }
+
+    /// Update live server config for future sessions and push VR/DP-VR settings to active session(s).
+    pub fn update_vr_config(&self, cfg: &ServerConfig) {
+        if let Ok(mut guard) = self.live_cfg.write() {
+            *guard = cfg.clone();
+        }
+        let vr_active = self
+            .status
+            .read()
+            .map(|s| s.connected_peer.as_ref().is_some_and(|p| p.vr_streaming))
+            .unwrap_or(false);
+        if !vr_active {
+            let (eff_w, eff_h) = cfg.effective_vr_resolution();
+            let eff_fps = cfg.effective_vr_fps();
+            let dp_mode = cfg.effective_dp_mode();
+            self.vr_hub.set_render_resolution(eff_w, eff_h);
+            self.vr_hub.set_dp_mode(dp_mode, cfg.dpvr_rotation);
+            self.vr_hub.set_refresh_rate(eff_fps as f32);
+            let _ = write_driver_full_config(eff_w, eff_h, eff_fps, dp_mode, cfg.dpvr_rotation);
+        }
+        self.send_tracking_cmd(TrackingControlCmd::UpdateVrConfig {
+            dpvr_mode: cfg.dpvr_mode,
+            dpvr_clarity_mode: cfg.dpvr_clarity_mode,
+            dpvr_rotation: cfg.dpvr_rotation,
+            dpvr_color_mode: cfg.dpvr_color_mode.clone(),
+            dpvr_gamma: cfg.dpvr_gamma,
+            vr_width: cfg.vr_width,
+            vr_height: cfg.vr_height,
+            vr_fps: cfg.vr_fps,
+        });
     }
 
     pub fn send_pch_input(&self, ev: InputDeviceEvent) {
@@ -215,9 +258,15 @@ pub async fn start_server_runtime(
 ) -> anyhow::Result<RuntimeHandle> {
     vr_hub.set_osc_config(cfg.osc_enabled, cfg.osc_target);
     vr_hub.set_vrcft_mode(cfg.vrcft_output_mode);
-    vr_hub.set_refresh_rate(cfg.vr_fps as f32);
-    vr_hub.set_render_resolution(cfg.vr_width, cfg.vr_height);
-    let _ = write_driver_display_config(cfg.vr_width, cfg.vr_height, cfg.vr_fps);
+    let (eff_w, eff_h) = cfg.effective_vr_resolution();
+    let eff_fps = cfg.effective_vr_fps();
+    let dp_mode = cfg.effective_dp_mode();
+    vr_hub.set_refresh_rate(eff_fps as f32);
+    vr_hub.set_render_resolution(eff_w, eff_h);
+    vr_hub.set_dp_mode(dp_mode, cfg.dpvr_rotation);
+    let _ = write_driver_full_config(eff_w, eff_h, eff_fps, dp_mode, cfg.dpvr_rotation);
+
+    let live_cfg = Arc::new(RwLock::new(cfg.clone()));
 
     let vdisp_mgr = VirtualDisplayManager::new();
 
@@ -333,6 +382,7 @@ pub async fn start_server_runtime(
         tracking_cmd_tx: tracking_cmd_tx.clone(),
         pch_input_tx: pch_input_tx.clone(),
         manual_connect_tx,
+        live_cfg: Arc::clone(&live_cfg),
         stop_tx: stop_tx.clone(),
     };
 
@@ -352,8 +402,9 @@ pub async fn start_server_runtime(
                         Ok((stream, peer_addr)) => {
                             info!(peer = %peer_addr, "accepted incoming TCP connection from HMD");
                             let (sender, rx) = spawn_tcp_transport(stream, peer_addr);
+                            let cur_cfg = live_cfg.read().unwrap().clone();
                             let sess = PeerSession::with_runtime(
-                                cfg.clone(),
+                                cur_cfg,
                                 sender,
                                 Arc::clone(&vr_hub),
                                 Some(Arc::clone(&status)),
@@ -371,8 +422,9 @@ pub async fn start_server_runtime(
                     }
                 }
                 Some((usb_sender, usb_pkt_rx)) = usb_rx.recv() => {
+                    let cur_cfg = live_cfg.read().unwrap().clone();
                     let sess = PeerSession::with_runtime(
-                        cfg.clone(),
+                        cur_cfg,
                         usb_sender,
                         Arc::clone(&vr_hub),
                         Some(Arc::clone(&status)),
@@ -389,7 +441,7 @@ pub async fn start_server_runtime(
                 Some(addr) = manual_connect_rx.recv() => {
                     info!(addr = %addr, "initiating manual TCP connection to PICO HMD");
                     push_runtime_log(&Some(Arc::clone(&status)), format!("Connecting to HMD {addr}..."));
-                    let c = cfg.clone();
+                    let c = live_cfg.read().unwrap().clone();
                     let hub = Arc::clone(&vr_hub);
                     let st = Arc::clone(&status);
                     let h_rx = haptic_tx.subscribe();
@@ -440,7 +492,7 @@ pub async fn start_server_runtime(
                             &Some(Arc::clone(&status)),
                             format!("Discovered HMD {} ({}, {})", peer.addr, peer.service_id, peer.method),
                         );
-                        let c = cfg.clone();
+                        let c = live_cfg.read().unwrap().clone();
                         let hub = Arc::clone(&vr_hub);
                         let st = Arc::clone(&status);
                         let h_rx = haptic_tx.subscribe();

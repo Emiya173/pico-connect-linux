@@ -36,7 +36,7 @@ use pico_connect_linux::vr::face_tracking::{
 use pico_connect_linux::vr::session::{VrFrameSource, VrTrackingHub};
 use pico_connect_linux::vr::steamvr_install::{
     SteamVrStatus, inspect_steamvr_status, install_and_register_steamvr, launch_steamvr,
-    unregister_steamvr, write_driver_display_config,
+    unregister_steamvr, write_driver_full_config,
 };
 
 const BG_APP: Color32 = Color32::from_rgb(17, 20, 27);
@@ -764,8 +764,15 @@ impl PicoGuiApp {
                         if vr_res_changed {
                             self.cfg.vr_width = self.cfg.vr_width.clamp(320, 8192) & !1;
                             self.cfg.vr_height = self.cfg.vr_height.clamp(320, 8192) & !1;
-                            self.vr_hub.set_render_resolution(self.cfg.vr_width, self.cfg.vr_height);
-                            let _ = write_driver_display_config(self.cfg.vr_width, self.cfg.vr_height, self.cfg.vr_fps);
+                            if let Some(h) = &self.handle {
+                                h.update_vr_config(&self.cfg);
+                            } else {
+                                let (ew, eh) = self.cfg.effective_vr_resolution();
+                                let eff_fps = self.cfg.effective_vr_fps();
+                                let dm = self.cfg.effective_dp_mode();
+                                self.vr_hub.set_render_resolution(ew, eh);
+                                let _ = write_driver_full_config(ew, eh, eff_fps, dm, self.cfg.dpvr_rotation);
+                            }
                         }
                     });
                     ui.end_row();
@@ -778,8 +785,15 @@ impl PicoGuiApp {
                                 .clicked()
                             {
                                 self.cfg.vr_fps = fps;
-                                self.vr_hub.set_refresh_rate(fps as f32);
-                                let _ = write_driver_display_config(self.cfg.vr_width, self.cfg.vr_height, self.cfg.vr_fps);
+                                if let Some(h) = &self.handle {
+                                    h.update_vr_config(&self.cfg);
+                                } else {
+                                    let (ew, eh) = self.cfg.effective_vr_resolution();
+                                    let eff_fps = self.cfg.effective_vr_fps();
+                                    let dm = self.cfg.effective_dp_mode();
+                                    self.vr_hub.set_refresh_rate(eff_fps as f32);
+                                    let _ = write_driver_full_config(ew, eh, eff_fps, dm, self.cfg.dpvr_rotation);
+                                }
                             }
                         }
                     });
@@ -837,6 +851,112 @@ impl PicoGuiApp {
                         });
                     ui.end_row();
                 });
+        });
+
+        ui.add_space(10.0);
+
+        card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "DP-VR 无损直连模式 (DisplayPort 1.4 + DSC)",
+                        "DP-VR Lossless Direct Mode (DisplayPort 1.4 + DSC)",
+                    ))
+                    .size(15.0)
+                    .strong(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    pill_badge(
+                        ui,
+                        if self.cfg.dpvr_mode {
+                            tr(lang, "DP 直出已启用 (5176×2804@90Hz)", "DP Direct Enabled (5176×2804@90Hz)")
+                        } else {
+                            tr(lang, "串流模式", "Streaming Mode")
+                        },
+                        if self.cfg.dpvr_mode { STATUS_OK } else { TEXT_MUTED },
+                    );
+                });
+            });
+            ui.separator();
+            let mut dp_changed = false;
+            dp_changed |= ui
+                .checkbox(
+                    &mut self.cfg.dpvr_mode,
+                    tr(
+                        lang,
+                        "启用 DP-VR 直连（关闭视频编码通道，经 Vulkan DRM Lease 直出 5176×2804@90Hz + 4行帧内元数据）",
+                        "Enable DP-VR Direct Mode (zero video encoding; Vulkan DRM Lease 5176×2804@90Hz + 4-row metadata)",
+                    ),
+                )
+                .changed();
+
+            ui.add_enabled_ui(self.cfg.dpvr_mode, |ui| {
+                egui::Grid::new("dpvr_grid")
+                    .num_columns(2)
+                    .spacing([18.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label(tr(lang, "DP 清晰度档位 (官方3档):", "DP Clarity Tier (3 Official Modes):"));
+                        ui.horizontal_wrapped(|ui| {
+                            for (mode, label) in [
+                                (1u32, tr(lang, "超清 2800×2588 (1:1 线性)", "Ultra 2800×2588 (1:1 Linear)")),
+                                (2u32, tr(lang, "极清+ 4200×3882 (固定 AADT)", "UHD+ 4200×3882 (Fixed AADT)")),
+                                (3u32, tr(lang, "传奇+ 5600×5176 (眼追 ET-AADT)", "Legend+ 5600×5176 (Eye-Tracked AADT)")),
+                            ] {
+                                if ui
+                                    .selectable_label(self.cfg.dpvr_clarity_mode == mode, label)
+                                    .clicked()
+                                {
+                                    self.cfg.dpvr_clarity_mode = mode;
+                                    dp_changed = true;
+                                }
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label(tr(lang, "单眼面板旋转校准:", "Eye Panel Rotation Calibration:"));
+                        ui.horizontal_wrapped(|ui| {
+                            for (rot, label) in [
+                                (0u32, tr(lang, "90° 顺时针 (默认)", "90° CW (Default)")),
+                                (1u32, tr(lang, "90° 逆时针", "90° CCW")),
+                                (2u32, tr(lang, "0° 不旋转", "0° None")),
+                                (3u32, "180°"),
+                            ] {
+                                if ui
+                                    .selectable_label(self.cfg.dpvr_rotation == rot, label)
+                                    .clicked()
+                                {
+                                    self.cfg.dpvr_rotation = rot;
+                                    dp_changed = true;
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    });
+            });
+            if dp_changed {
+                if let Some(h) = &self.handle {
+                    h.update_vr_config(&self.cfg);
+                } else {
+                    let (ew, eh) = self.cfg.effective_vr_resolution();
+                    let eff_fps = self.cfg.effective_vr_fps();
+                    let dm = self.cfg.effective_dp_mode();
+                    self.vr_hub.set_render_resolution(ew, eh);
+                    self.vr_hub.set_refresh_rate(eff_fps as f32);
+                    self.vr_hub.set_dp_mode(dm, self.cfg.dpvr_rotation);
+                    let _ = write_driver_full_config(ew, eh, eff_fps, dm, self.cfg.dpvr_rotation);
+                }
+                self.push_config_live();
+            }
+            ui.label(
+                RichText::new(tr(
+                    lang,
+                    "需显卡与线材支持 DP 1.4 + DSC，USB 2.0/3.0 仅跑 6DoF/音频；支持 Wayland DRM Lease (KWin 6) 与 Vulkan VK_KHR_display。",
+                    "Requires DP 1.4 + DSC; USB 2.0/3.0 carries tracking + audio only. Uses Wayland wp_drm_lease_v1 (KWin 6) or Vulkan VK_KHR_display.",
+                ))
+                .size(11.0)
+                .color(TEXT_MUTED),
+            );
         });
 
         ui.add_space(10.0);
@@ -2026,7 +2146,10 @@ impl PicoGuiApp {
                     ))
                     .clicked()
                 {
-                    let _ = write_driver_display_config(self.cfg.vr_width, self.cfg.vr_height, self.cfg.vr_fps);
+                    let (ew, eh) = self.cfg.effective_vr_resolution();
+                    let eff_fps = self.cfg.effective_vr_fps();
+                    let dm = self.cfg.effective_dp_mode();
+                    let _ = write_driver_full_config(ew, eh, eff_fps, dm, self.cfg.dpvr_rotation);
                     match install_and_register_steamvr(false) {
                         Ok(msg) => {
                             self.poll_steamvr_status_async();
@@ -2039,7 +2162,10 @@ impl PicoGuiApp {
                     .button(tr(lang, "安装 + 旧版 Vulkan Layer", "Install + Legacy Vulkan Layer"))
                     .clicked()
                 {
-                    let _ = write_driver_display_config(self.cfg.vr_width, self.cfg.vr_height, self.cfg.vr_fps);
+                    let (ew, eh) = self.cfg.effective_vr_resolution();
+                    let eff_fps = self.cfg.effective_vr_fps();
+                    let dm = self.cfg.effective_dp_mode();
+                    let _ = write_driver_full_config(ew, eh, eff_fps, dm, self.cfg.dpvr_rotation);
                     match install_and_register_steamvr(true) {
                         Ok(msg) => {
                             self.poll_steamvr_status_async();

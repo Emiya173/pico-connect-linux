@@ -9,6 +9,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use tracing::info;
@@ -49,18 +50,38 @@ pub fn driver_config_path() -> PathBuf {
     pico_data_dir().join("driver-config.txt")
 }
 
-/// Persist per-eye render resolution & refresh rate for `driver_pico_linux.so` to read on
-/// SteamVR startup (supports up to 8192x8192 per eye).
-pub fn write_driver_display_config(eye_width: u32, eye_height: u32, fps: u32) -> Result<()> {
+/// Persist per-eye render resolution, refresh rate, and DP-VR Direct Mode settings for
+/// `driver_pico_linux.so` to read on SteamVR startup (supports up to 8192x8192 per eye).
+pub fn write_driver_full_config(
+    eye_width: u32,
+    eye_height: u32,
+    fps: u32,
+    dp_mode: u32,
+    dp_rotation: u32,
+) -> Result<()> {
     let w = eye_width.clamp(320, 8192) & !1;
     let h = eye_height.clamp(320, 8192) & !1;
     let f = fps.clamp(30, 144);
+    let dm = dp_mode.min(3);
+    let dr = dp_rotation.min(3);
     let path = driver_config_path();
-    let tmp = path.with_extension("txt.tmp");
-    let body = format!("width={w}\nheight={h}\nfps={f}\n");
-    fs::write(&tmp, body)?;
-    fs::rename(&tmp, &path)?;
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("driver-config.{}.{}.tmp", std::process::id(), seq));
+    let body = format!("width={w}\nheight={h}\nfps={f}\ndp_mode={dm}\ndp_rotation={dr}\n");
+    if let Err(e) = fs::write(&tmp, body) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
+}
+
+pub fn write_driver_display_config(eye_width: u32, eye_height: u32, fps: u32) -> Result<()> {
+    write_driver_full_config(eye_width, eye_height, fps, 0, 0)
 }
 
 /// Locate pre-built C++ driver `.so` next to current executable or in `./steamvr-driver/build/`.

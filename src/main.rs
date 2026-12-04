@@ -15,7 +15,7 @@ use pico_connect_linux::vr::face_tracking::{FaceTrackingMode, VrcftOutputMode};
 use pico_connect_linux::vr::session::{VrFrameSource, VrTrackingHub};
 use pico_connect_linux::vr::steamvr_install::{
     inspect_steamvr_status, install_and_register_steamvr, unregister_steamvr,
-    write_driver_display_config,
+    write_driver_full_config,
 };
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -98,11 +98,11 @@ struct Args {
     desktop_bitrate: u32,
 
     /// VR per-eye width (up to 8192)
-    #[arg(long, default_value_t = 2160)]
+    #[arg(long, default_value_t = 2592)]
     vr_width: u32,
 
     /// VR per-eye height (up to 8192)
-    #[arg(long, default_value_t = 2160)]
+    #[arg(long, default_value_t = 2592)]
     vr_height: u32,
 
     /// VR target FPS (72 / 90 / 120)
@@ -177,6 +177,18 @@ struct Args {
     #[arg(long)]
     no_hand_tracking: bool,
 
+    /// Enable lossless DisplayPort Direct Mode (DP-VR: 5176x2804@90Hz via Vulkan DRM Lease, no video encoding)
+    #[arg(long)]
+    dpvr: bool,
+
+    /// DP-VR clarity mode (1 = 2800x2588, 2 = 4200x3882 AADT, 3 = 5600x5176 ET-AADT)
+    #[arg(long, default_value_t = 3)]
+    dpvr_clarity: u32,
+
+    /// DP-VR eye panel rotation inside 5176x2800 frame (0 = 90 CW, 1 = 90 CCW, 2 = 0 deg, 3 = 180 deg)
+    #[arg(long, default_value_t = 0)]
+    dpvr_rotation: u32,
+
     /// VRChat OSC UDP target for face & eye tracking
     #[arg(long, default_value = "127.0.0.1:9000")]
     osc_target: SocketAddr,
@@ -222,7 +234,15 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
     if args.install_steamvr {
-        let _ = write_driver_display_config(args.vr_width, args.vr_height, args.vr_fps);
+        let dp_mode = if args.dpvr { args.dpvr_clarity.clamp(1, 3) } else { 0 };
+        let (eff_w, eff_h) = match dp_mode {
+            1 => (2800, 2588),
+            2 => (4200, 3882),
+            3 => (5600, 5176),
+            _ => (args.vr_width.clamp(320, 8192) & !1, args.vr_height.clamp(320, 8192) & !1),
+        };
+        let eff_fps = if dp_mode > 0 { 90 } else { args.vr_fps.clamp(30, 144) };
+        let _ = write_driver_full_config(eff_w, eff_h, eff_fps, dp_mode, args.dpvr_rotation);
         let msg = install_and_register_steamvr(args.with_vk_layer)?;
         println!("{msg}");
         let st = inspect_steamvr_status();
@@ -272,13 +292,13 @@ async fn main() -> anyhow::Result<()> {
         vr_fps: args.vr_fps,
         vr_bitrate_kbps: args.vr_bitrate,
         vr_resolution_preset: match args.vr_width {
-            0..=1500 => "smooth",
-            1501..=1750 => "sd",
-            1751..=2000 => "hd",
-            2001..=2300 => "ultra",
-            2301..=2650 => "uhd",
-            2651..=2900 => "uhdplus",
-            2901..=3300 => "legend",
+            0..=1800 => "smooth",
+            1801..=2050 => "sd",
+            2051..=2400 => "hd",
+            2401..=2850 => "ultra",
+            2851..=3300 => "uhd",
+            3301..=3900 => "uhdplus",
+            3901..=4750 => "legend",
             _ => "legendplus",
         }
         .to_string(),
@@ -287,7 +307,7 @@ async fn main() -> anyhow::Result<()> {
         super_resolution: args.super_resolution,
         sharpen_rate: args.sharpen_rate.min(100),
         desktop_sharpen_rate: args.desktop_sharpen.min(100),
-        gamma: args.gamma.clamp(0.5, 1.5),
+        gamma: if args.gamma.is_finite() { args.gamma.clamp(0.5, 1.5) } else { 1.0 },
         color_mode: args.color_mode,
         auto_bitrate: args.auto_bitrate,
         frame_buffer: !args.no_frame_buffer,
@@ -309,6 +329,11 @@ async fn main() -> anyhow::Result<()> {
         vrcft_output_mode: VrcftOutputMode::VrcftStandalone,
         enable_eye_tracking: !args.no_eye_tracking,
         enable_hand_tracking: !args.no_hand_tracking,
+        dpvr_mode: args.dpvr,
+        dpvr_clarity_mode: args.dpvr_clarity.clamp(1, 3),
+        dpvr_color_mode: "default".to_string(),
+        dpvr_gamma: 1.0,
+        dpvr_rotation: args.dpvr_rotation.min(3),
         osc_enabled: !args.no_osc,
         osc_target: args.osc_target,
     };

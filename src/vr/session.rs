@@ -403,6 +403,8 @@ pub struct VrTrackingState {
     pub refresh_rate: f32,
     pub render_eye_width: u32,
     pub render_eye_height: u32,
+    pub dp_mode: u32,
+    pub dp_rotation: u32,
     pub hmd_battery_percent: i32,
     pub clock_offset_us: i64,
     pub face: FaceTrackingSnapshot,
@@ -438,8 +440,10 @@ impl Default for VrTrackingState {
             },
             ipd: 0.064,
             refresh_rate: 90.0,
-            render_eye_width: 2160,
-            render_eye_height: 2160,
+            render_eye_width: 2592,
+            render_eye_height: 2592,
+            dp_mode: 0,
+            dp_rotation: 0,
             hmd_battery_percent: 100,
             clock_offset_us: 0,
             face: FaceTrackingSnapshot::default(),
@@ -530,13 +534,19 @@ impl VrTrackingHub {
     }
 
     pub fn set_refresh_rate(&self, fps: f32) {
-        self.state.write().unwrap().refresh_rate = fps.clamp(60.0, 144.0);
+        self.state.write().unwrap().refresh_rate = fps.clamp(30.0, 144.0);
     }
 
     pub fn set_render_resolution(&self, eye_width: u32, eye_height: u32) {
         let mut st = self.state.write().unwrap();
         st.render_eye_width = eye_width.clamp(320, 8192) & !1;
         st.render_eye_height = eye_height.clamp(320, 8192) & !1;
+    }
+
+    pub fn set_dp_mode(&self, dp_mode: u32, dp_rotation: u32) {
+        let mut st = self.state.write().unwrap();
+        st.dp_mode = dp_mode.min(3);
+        st.dp_rotation = dp_rotation.min(3);
     }
 
     pub fn set_osc_config(&self, enabled: bool, target: SocketAddr) {
@@ -860,8 +870,8 @@ pub fn spawn_vr_stereo_streamer(
     right_kf_rx: mpsc::Receiver<()>,
     stop_rx: watch::Receiver<bool>,
 ) {
-    per_eye_cfg.width = (per_eye_cfg.width.max(320)) & !1;
-    per_eye_cfg.height = (per_eye_cfg.height.max(320)) & !1;
+    per_eye_cfg.width = per_eye_cfg.width.clamp(320, 8192) & !1;
+    per_eye_cfg.height = per_eye_cfg.height.clamp(320, 8192) & !1;
     per_eye_cfg.fps = per_eye_cfg.fps.clamp(30, 144);
 
     let (left_raw_tx, left_raw_rx) = mpsc::channel::<(Vec<u8>, FramePoseMeta)>(3);

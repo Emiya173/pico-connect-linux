@@ -17,6 +17,8 @@
 #include <vulkan/vulkan.h>
 #include <openvr_driver.h>
 
+#include "dp_direct_output.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -41,7 +43,7 @@
 namespace {
 
 constexpr uint32_t kBridgeMagic = 0x5049434Fu; // "PICO"
-constexpr uint32_t kBridgeVersion = 3u;
+constexpr uint32_t kBridgeVersion = 4u;
 constexpr uint32_t kShmMagic = 0x50564B46u;    // "PVKF"
 constexpr size_t kShmHeaderSize = 128;
 // 256 MiB stereo RGBA8 SHM slot (supports up to 5792x5792 per eye raw, plus GPU blit-downscale
@@ -69,7 +71,7 @@ struct BridgeHandData {
 };
 static_assert(sizeof(BridgeHandData) == 792, "BridgeHandData must be 792 bytes");
 
-// Must match `BridgeTrackingPacket` in `src/vr/steamvr_bridge.rs` (1856 bytes).
+// Must match `BridgeTrackingPacket` in `src/vr/steamvr_bridge.rs` (1880 bytes).
 struct BridgeTrackingPacket {
     uint32_t magic;
     uint32_t version;
@@ -83,6 +85,10 @@ struct BridgeTrackingPacket {
     float refresh_rate;
     uint32_t eye_width;
     uint32_t eye_height;
+    uint32_t dp_mode;
+    uint32_t dp_rotation;
+    float left_gaze[2];
+    float right_gaze[2];
     float left_fov[4];
     float right_fov[4];
     uint32_t left_active;
@@ -108,7 +114,7 @@ struct BridgeTrackingPacket {
     BridgeHandData left_hand;
     BridgeHandData right_hand;
 };
-static_assert(sizeof(BridgeTrackingPacket) == 1856, "BridgeTrackingPacket must be 1856 bytes");
+static_assert(sizeof(BridgeTrackingPacket) == 1880, "BridgeTrackingPacket must be 1880 bytes");
 
 struct BridgeHapticPacket {
     uint32_t magic;
@@ -159,7 +165,8 @@ std::string GetBridgeSocketPath() { return GetDataDir() + "/vr-bridge.sock"; }
 std::string GetShmFramePath() { return GetDataDir() + "/vr-frames.shm"; }
 std::string GetDriverConfigPath() { return GetDataDir() + "/driver-config.txt"; }
 
-void LoadDriverDisplayConfig(uint32_t& eye_w, uint32_t& eye_h, float& fps) {
+void LoadDriverDisplayConfig(uint32_t& eye_w, uint32_t& eye_h, float& fps,
+                             uint32_t& dp_mode, uint32_t& dp_rotation) {
     FILE* f = std::fopen(GetDriverConfigPath().c_str(), "r");
     if (!f) return;
     char line[128]{};
@@ -172,6 +179,10 @@ void LoadDriverDisplayConfig(uint32_t& eye_w, uint32_t& eye_h, float& fps) {
             eye_h = val_u & ~1u;
         } else if (std::sscanf(line, "fps=%f", &val_f) == 1 && val_f >= 30.0f && val_f <= 144.0f) {
             fps = val_f;
+        } else if (std::sscanf(line, "dp_mode=%u", &val_u) == 1 && val_u <= 3) {
+            dp_mode = val_u;
+        } else if (std::sscanf(line, "dp_rotation=%u", &val_u) == 1 && val_u <= 3) {
+            dp_rotation = val_u;
         }
     }
     std::fclose(f);
@@ -303,6 +314,15 @@ public:
             target_eye_w_.store(w & ~1u, std::memory_order_relaxed);
             target_eye_h_.store(h & ~1u, std::memory_order_relaxed);
         }
+    }
+    void SetDpState(uint32_t dp_mode, uint32_t dp_rotation,
+                    const pico_dp::DpEyeMetadata& left_meta,
+                    const pico_dp::DpEyeMetadata& right_meta) {
+        std::lock_guard<std::mutex> lk(dp_meta_mu_);
+        dp_mode_ = dp_mode;
+        dp_rotation_ = dp_rotation;
+        dp_meta_left_ = left_meta;
+        dp_meta_right_ = right_meta;
     }
     bool HasAdapterLuid(uint64_t* out_luid) const {
         if (has_luid_ && out_luid) {
@@ -456,7 +476,7 @@ public:
         auto layers = std::move(submitted_layers_);
         submitted_layers_.clear();
 
-        if (!ready_ || !shm_ptr_ || layers.empty()) return;
+        if (!ready_ || layers.empty()) return;
 
         // Wait for any previous in-flight GPU work before touching cmd_buf_/fence_/staging
         if (fence_in_flight_) {
@@ -481,6 +501,41 @@ public:
             }
         }
         if (!active || !tl || !tr) return;
+
+        // Zero-copy Linux DP-VR Direct Mode path: render directly into DisplayPort 5176x2804@90Hz
+        // swapchain with official AADT packing + 457-bit in-frame metadata (bypasses SHM & NVENC!).
+        uint32_t cur_dp_mode = 0;
+        uint32_t cur_dp_rot = 0;
+        pico_dp::DpEyeMetadata cur_meta_l{};
+        pico_dp::DpEyeMetadata cur_meta_r{};
+        {
+            std::lock_guard<std::mutex> dlk(dp_meta_mu_);
+            cur_dp_mode = dp_mode_;
+            cur_dp_rot = dp_rotation_;
+            cur_meta_l = dp_meta_left_;
+            cur_meta_r = dp_meta_right_;
+        }
+        if (cur_dp_mode > 0 && has_graphics_queue_) {
+            if (dp_out_.EnsureActive()) {
+                uint32_t fidx = ++dp_frame_index_;
+                cur_meta_l.frame_index = fidx;
+                cur_meta_r.frame_index = fidx;
+                if (dp_out_.PresentDirect(cmd_buf_, fence_,
+                                          tl->image, tl->format, active->left_bounds,
+                                          tr->image, tr->format, active->right_bounds,
+                                          cur_meta_l, cur_meta_r,
+                                          static_cast<int32_t>(cur_dp_mode),
+                                          static_cast<int32_t>(cur_dp_rot))) {
+                    fence_in_flight_ = true;
+                    return;
+                }
+            }
+            // In DP-VR mode no streaming video channels exist; skip SHM copy while waiting for DP cable.
+            return;
+        } else if (dp_out_.IsActive()) {
+            dp_out_.Shutdown();
+        }
+        if (!shm_ptr_) return;
 
         auto span_dim = [](uint32_t full, float mn, float mx) -> uint32_t {
             float span = std::fabs(std::clamp(mx, 0.0f, 1.0f) - std::clamp(mn, 0.0f, 1.0f));
@@ -722,12 +777,33 @@ private:
         app.pApplicationName = "pico_connect_linux_driver";
         app.apiVersion = VK_API_VERSION_1_1;
 
-        const char* inst_exts[] = {VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME};
+        auto pfn_enum_inst_ext = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
+            pfn_get_inst_(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties"));
+        std::vector<const char*> inst_exts;
+        auto try_add_inst_ext = [&](const char* name) {
+            if (!pfn_enum_inst_ext) return;
+            uint32_t cnt = 0;
+            if (pfn_enum_inst_ext(nullptr, &cnt, nullptr) != VK_SUCCESS || cnt == 0) return;
+            std::vector<VkExtensionProperties> props(cnt);
+            pfn_enum_inst_ext(nullptr, &cnt, props.data());
+            for (const auto& p : props) {
+                if (std::strcmp(p.extensionName, name) == 0) {
+                    inst_exts.push_back(name);
+                    return;
+                }
+            }
+        };
+        try_add_inst_ext(VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME);
+        try_add_inst_ext(VK_KHR_SURFACE_EXTENSION_NAME);
+        try_add_inst_ext(VK_KHR_DISPLAY_EXTENSION_NAME);
+        try_add_inst_ext(VK_EXT_DIRECT_MODE_DISPLAY_EXTENSION_NAME);
+        try_add_inst_ext(VK_EXT_ACQUIRE_DRM_DISPLAY_EXTENSION_NAME);
+
         VkInstanceCreateInfo ici{};
         ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
         ici.pApplicationInfo = &app;
-        ici.enabledExtensionCount = 1;
-        ici.ppEnabledExtensionNames = inst_exts;
+        ici.enabledExtensionCount = static_cast<uint32_t>(inst_exts.size());
+        ici.ppEnabledExtensionNames = inst_exts.empty() ? nullptr : inst_exts.data();
 
         if (pfn_create_inst(&ici, nullptr, &instance_) != VK_SUCCESS) {
             ici.enabledExtensionCount = 0;
@@ -804,16 +880,30 @@ private:
         qci.queueCount = 1;
         qci.pQueuePriorities = &prio;
 
-        const char* dev_exts[] = {
+        std::vector<const char*> dev_exts = {
             VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,
             VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
         };
+        if (auto pfn_enum_dev_ext = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+                pfn_get_inst_(instance_, "vkEnumerateDeviceExtensionProperties"))) {
+            uint32_t cnt = 0;
+            if (pfn_enum_dev_ext(phys_, nullptr, &cnt, nullptr) == VK_SUCCESS && cnt > 0) {
+                std::vector<VkExtensionProperties> props(cnt);
+                pfn_enum_dev_ext(phys_, nullptr, &cnt, props.data());
+                for (const auto& p : props) {
+                    if (std::strcmp(p.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) {
+                        dev_exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+                        break;
+                    }
+                }
+            }
+        }
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        dci.enabledExtensionCount = 2;
-        dci.ppEnabledExtensionNames = dev_exts;
+        dci.enabledExtensionCount = static_cast<uint32_t>(dev_exts.size());
+        dci.ppEnabledExtensionNames = dev_exts.data();
 
         if (pfn_create_device_(phys_, &dci, nullptr, &device_) != VK_SUCCESS) {
             return false;
@@ -849,6 +939,8 @@ private:
             return false;
         }
 
+        dp_out_.BindVulkan(instance_, phys_, device_, queue_, queue_family_, mem_props_,
+                           pfn_get_inst_, pfn_get_dev_proc_);
         ready_ = true;
         return true;
     }
@@ -858,6 +950,7 @@ private:
             pfn_dev_wait_idle_(device_);
         }
         fence_in_flight_ = false;
+        dp_out_.Shutdown();
         DestroyAllTexturesLocked();
         DestroyResolveImageLocked();
         DestroyStagingLocked();
@@ -999,6 +1092,7 @@ private:
         if (h == 0) return;
         auto it = textures_.find(h);
         if (it != textures_.end()) {
+            dp_out_.NotifyImportedImageDestroyed(it->second.image);
             if (device_) {
                 if (it->second.image && pfn_destroy_image_)
                     pfn_destroy_image_(device_, it->second.image, nullptr);
@@ -1015,6 +1109,7 @@ private:
     void DestroyAllTexturesLocked() {
         auto* ipc = vr::VRIPCResourceManager();
         for (auto& [h, tex] : textures_) {
+            dp_out_.NotifyImportedImageDestroyed(tex.image);
             if (device_) {
                 if (tex.image && pfn_destroy_image_) pfn_destroy_image_(device_, tex.image, nullptr);
                 if (tex.memory && pfn_free_mem_) pfn_free_mem_(device_, tex.memory, nullptr);
@@ -1220,6 +1315,14 @@ private:
     std::atomic<uint32_t> target_eye_w_{0};
     std::atomic<uint32_t> target_eye_h_{0};
 
+    std::mutex dp_meta_mu_;
+    uint32_t dp_mode_ = 0;
+    uint32_t dp_rotation_ = 0;
+    uint32_t dp_frame_index_ = 0;
+    pico_dp::DpEyeMetadata dp_meta_left_{};
+    pico_dp::DpEyeMetadata dp_meta_right_{};
+    pico_dp::LinuxDpDirectOutput dp_out_;
+
     std::unordered_map<vr::SharedTextureHandle_t, ImportedTex> textures_;
     std::vector<SwapSet> swap_sets_;
     std::vector<SubmittedLayer> submitted_layers_;
@@ -1268,10 +1371,12 @@ class PicoHmdDevice : public vr::ITrackedDeviceServerDriver,
                       public vr::IVRDisplayComponent,
                       public vr::IVRDriverDirectModeComponent {
 public:
-    PicoHmdDevice(uint32_t eye_w, uint32_t eye_h, float fps)
+    PicoHmdDevice(uint32_t eye_w, uint32_t eye_h, float fps, uint32_t dp_mode, uint32_t dp_rotation)
         : eye_w_(eye_w), eye_h_(eye_h), fps_(fps) {
         pose_ = MakePose(false, nullptr, nullptr, nullptr, nullptr);
         direct_vk_.SetTargetEyeSize(eye_w, eye_h);
+        pico_dp::DpEyeMetadata init_meta{};
+        direct_vk_.SetDpState(dp_mode, dp_rotation, init_meta, init_meta);
     }
 
     vr::EVRInitError Activate(uint32_t unObjectId) override {
@@ -1362,6 +1467,25 @@ public:
                 left_fov_[i] = pkt.left_fov[i];
                 right_fov_[i] = pkt.right_fov[i];
             }
+        }
+        {
+            pico_dp::DpEyeMetadata ml{};
+            pico_dp::DpEyeMetadata mr{};
+            for (int i = 0; i < 4; ++i) {
+                ml.fov[i] = pkt.left_fov[i];
+                mr.fov[i] = pkt.right_fov[i];
+                ml.orientation[i] = pkt.hmd_rot[i];
+                mr.orientation[i] = pkt.hmd_rot[i];
+            }
+            for (int i = 0; i < 3; ++i) {
+                ml.position[i] = pkt.hmd_pos[i];
+                mr.position[i] = pkt.hmd_pos[i];
+            }
+            ml.gaze[0] = pkt.left_gaze[0];
+            ml.gaze[1] = pkt.left_gaze[1];
+            mr.gaze[0] = pkt.right_gaze[0];
+            mr.gaze[1] = pkt.right_gaze[1];
+            direct_vk_.SetDpState(pkt.dp_mode, pkt.dp_rotation, ml, mr);
         }
         if (ipd_changed) {
             vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_UserIpdMeters_Float, new_ipd);
@@ -1826,12 +1950,14 @@ public:
     vr::EVRInitError Init(vr::IVRDriverContext* pDriverContext) override {
         VR_INIT_SERVER_DRIVER_CONTEXT(pDriverContext);
 
-        uint32_t eye_w = 2160;
-        uint32_t eye_h = 2160;
+        uint32_t eye_w = 2592;
+        uint32_t eye_h = 2592;
         float fps = 90.0f;
-        LoadDriverDisplayConfig(eye_w, eye_h, fps);
+        uint32_t dp_mode = 0;
+        uint32_t dp_rotation = 0;
+        LoadDriverDisplayConfig(eye_w, eye_h, fps, dp_mode, dp_rotation);
 
-        hmd_ = new PicoHmdDevice(eye_w, eye_h, fps);
+        hmd_ = new PicoHmdDevice(eye_w, eye_h, fps, dp_mode, dp_rotation);
         left_ctrl_ = new PicoControllerDevice(true);
         right_ctrl_ = new PicoControllerDevice(false);
 

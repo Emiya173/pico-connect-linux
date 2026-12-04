@@ -82,7 +82,7 @@ use crate::runtime::{ConnectedPeerInfo, RuntimeState, TrackingControlCmd, push_r
 use crate::transport::{CHANNEL_RPC_MAIN, TransportPacket, tcp::PeerSender};
 use crate::vr::face_tracking::{FaceTrackingMode, VrcftOutputMode};
 use crate::vr::session::{VrFrameSource, VrTrackingHub, spawn_vr_stereo_streamer};
-use crate::vr::steamvr_install::write_driver_display_config;
+use crate::vr::steamvr_install::write_driver_full_config;
 
 fn now_us() -> i64 {
     SystemTime::now()
@@ -146,6 +146,17 @@ pub struct ServerConfig {
     pub vrcft_output_mode: VrcftOutputMode,
     pub enable_eye_tracking: bool,
     pub enable_hand_tracking: bool,
+    /// Enable lossless DisplayPort Direct Mode (DP-VR: 5176x2804@90Hz via Vulkan DRM Lease,
+    /// zero video channels over USB, 4-row in-frame metadata shader).
+    pub dpvr_mode: bool,
+    /// Official PICO DP-VR clarity mode: 1 = 2800x2588, 2 = 4200x3882 (AADT), 3 = 5600x5176 (ET-AADT).
+    pub dpvr_clarity_mode: u32,
+    /// Official PICO DP-VR color mode: `"default"`, `"none"`, `"rec2020"`, `"hsv1_4"`.
+    pub dpvr_color_mode: String,
+    /// DP-VR display gamma `0.5..=1.5`.
+    pub dpvr_gamma: f32,
+    /// DP-VR eye panel rotation inside 5176x2800 active frame: 0=90° CW, 1=90° CCW, 2=0°, 3=180°.
+    pub dpvr_rotation: u32,
     pub osc_enabled: bool,
     pub osc_target: SocketAddr,
 }
@@ -186,6 +197,11 @@ impl Default for ServerConfig {
             vrcft_output_mode: VrcftOutputMode::VrcftStandalone,
             enable_eye_tracking: true,
             enable_hand_tracking: true,
+            dpvr_mode: false,
+            dpvr_clarity_mode: 3,
+            dpvr_color_mode: "default".to_string(),
+            dpvr_gamma: 1.0,
+            dpvr_rotation: 0,
             osc_enabled: true,
             osc_target: "127.0.0.1:9000".parse().unwrap(),
         }
@@ -241,6 +257,31 @@ impl ServerConfig {
         }
     }
 
+    pub fn effective_dp_mode(&self) -> u32 {
+        if self.dpvr_mode {
+            self.dpvr_clarity_mode.clamp(1, 3)
+        } else {
+            0
+        }
+    }
+
+    pub fn effective_vr_fps(&self) -> u32 {
+        if self.dpvr_mode {
+            90
+        } else {
+            self.vr_fps.clamp(30, 144)
+        }
+    }
+
+    pub fn effective_vr_resolution(&self) -> (u32, u32) {
+        match self.effective_dp_mode() {
+            1 => (2800, 2588),
+            2 => (4200, 3882),
+            3 => (5600, 5176),
+            _ => (self.vr_width.clamp(320, 8192) & !1, self.vr_height.clamp(320, 8192) & !1),
+        }
+    }
+
     /// Exact official PICO Connect v20.6.7 nested `config_json` schema (`game`, `desktop`, `general`, `lab`),
     /// verified directly from official `PICOConnect-v20.6.7.8` Electron `index.js`.
     pub fn default_config_json(&self) -> String {
@@ -253,7 +294,16 @@ impl ServerConfig {
         let bit_depth = self.effective_bit_depth();
         let sharpen = self.sharpen_rate.min(100);
         let desk_sharpen = self.desktop_sharpen_rate.min(100);
-        let gamma = self.gamma.clamp(0.5, 1.5);
+        let gamma = if self.gamma.is_finite() {
+            self.gamma.clamp(0.5, 1.5)
+        } else {
+            1.0
+        };
+        let dpvr_gamma = if self.dpvr_gamma.is_finite() {
+            self.dpvr_gamma.clamp(0.5, 1.5)
+        } else {
+            1.0
+        };
         let ft_mode = if self.enable_face_tracking {
             self.face_tracking_mode as i32
         } else {
@@ -277,13 +327,14 @@ impl ServerConfig {
                 "frameBuffer": self.frame_buffer,
                 "codec": codec_str,
                 "bitDepth": bit_depth,
-                "asw": self.asw_enabled,
+                "asw": self.asw_enabled && !self.dpvr_mode,
                 "sharpenRate": sharpen,
                 "superResolution": self.super_resolution,
                 "gamma": gamma,
                 "colorMode": self.color_mode,
                 "handTracking": self.enable_hand_tracking,
-                "performancePanel": self.performance_panel
+                "performancePanel": self.performance_panel,
+                "dpMode": self.effective_dp_mode()
             },
             "desktop": {
                 "sharpenRate": desk_sharpen,
@@ -302,7 +353,11 @@ impl ServerConfig {
                 "bodyTracking": false,
                 "superResolution": self.super_resolution,
                 "gamma": gamma,
-                "runtime": "steamxr"
+                "runtime": "steamxr",
+                "dpvrMode": self.dpvr_mode,
+                "dpvrClarityMode": self.dpvr_clarity_mode.clamp(1, 3),
+                "dpvrColorMode": self.dpvr_color_mode,
+                "dpvrGamma": dpvr_gamma
             }
         })
         .to_string()
@@ -349,6 +404,7 @@ pub struct PeerSession {
     vr_driver_width: u32,
     vr_driver_height: u32,
     vr_driver_fps: u32,
+    vr_config_dirty: bool,
     peer_connected: bool,
 }
 
@@ -366,9 +422,10 @@ impl PeerSession {
         tracking_cmd_rx: Option<broadcast::Receiver<TrackingControlCmd>>,
         stop_rx: Option<watch::Receiver<bool>>,
     ) -> Self {
-        let vr_w = (cfg.vr_width.clamp(320, 8192)) & !1;
-        let vr_h = (cfg.vr_height.clamp(320, 8192)) & !1;
-        let vr_fps = cfg.vr_fps.clamp(30, 144);
+        let (eff_w, eff_h) = cfg.effective_vr_resolution();
+        let vr_w = (eff_w.clamp(320, 8192)) & !1;
+        let vr_h = (eff_h.clamp(320, 8192)) & !1;
+        let vr_fps = cfg.effective_vr_fps();
         let initial_displays = status
             .as_ref()
             .and_then(|s| s.read().ok().map(|g| g.displays.clone()))
@@ -399,8 +456,23 @@ impl PeerSession {
             vr_driver_width: vr_w,
             vr_driver_height: vr_h,
             vr_driver_fps: vr_fps,
+            vr_config_dirty: false,
             peer_connected: false,
         }
+    }
+
+    fn apply_cfg_to_vr_driver(&mut self) {
+        let (eff_w, eff_h) = self.cfg.effective_vr_resolution();
+        let eff_fps = self.cfg.effective_vr_fps();
+        let dp_mode = self.cfg.effective_dp_mode();
+        self.vr_driver_width = eff_w;
+        self.vr_driver_height = eff_h;
+        self.vr_driver_fps = eff_fps;
+        self.vr_config_dirty = false;
+        self.vr_hub.set_render_resolution(eff_w, eff_h);
+        self.vr_hub.set_dp_mode(dp_mode, self.cfg.dpvr_rotation);
+        self.vr_hub.set_refresh_rate(eff_fps as f32);
+        let _ = write_driver_full_config(eff_w, eff_h, eff_fps, dp_mode, self.cfg.dpvr_rotation);
     }
 
     pub fn with_virtual_displays(mut self, vdisp_mgr: VirtualDisplayManager) -> Self {
@@ -671,12 +743,14 @@ impl PeerSession {
             }
             TrackingControlCmd::SetHalfFrameRate(flag) => {
                 self.cfg.asw_enabled = flag;
-                let ev = ChangeHalfFrameRateFlagEvent {
-                    half_frame_rate_flag: flag,
-                };
-                self.send_switch_notify(event_types::CHANGE_HALF_FRAME_RATE_FLAG, &ev)
-                    .await?;
-                info!(asw = flag, "sent ChangeHalfFrameRateFlagEvent (SSW/ASW) to HMD");
+                if !self.cfg.dpvr_mode {
+                    let ev = ChangeHalfFrameRateFlagEvent {
+                        half_frame_rate_flag: flag,
+                    };
+                    self.send_switch_notify(event_types::CHANGE_HALF_FRAME_RATE_FLAG, &ev)
+                        .await?;
+                    info!(asw = flag, "sent ChangeHalfFrameRateFlagEvent (SSW/ASW) to HMD");
+                }
             }
             TrackingControlCmd::SetPchEnabled(enable) => {
                 self.cfg.pch_enabled = enable;
@@ -748,6 +822,43 @@ impl PeerSession {
             TrackingControlCmd::SetSyncLayoutToOs(enable) => {
                 self.cfg.sync_layout_to_os = enable;
                 info!(enable, "updated sync_layout_to_os");
+            }
+            TrackingControlCmd::UpdateVrConfig {
+                dpvr_mode,
+                dpvr_clarity_mode,
+                dpvr_rotation,
+                dpvr_color_mode,
+                dpvr_gamma,
+                vr_width,
+                vr_height,
+                vr_fps,
+            } => {
+                self.cfg.dpvr_mode = dpvr_mode;
+                self.cfg.dpvr_clarity_mode = dpvr_clarity_mode.clamp(1, 3);
+                self.cfg.dpvr_rotation = dpvr_rotation.min(3);
+                self.cfg.dpvr_color_mode = dpvr_color_mode;
+                self.cfg.dpvr_gamma = if dpvr_gamma.is_finite() {
+                    dpvr_gamma.clamp(0.5, 1.5)
+                } else {
+                    1.0
+                };
+                self.cfg.vr_width = vr_width.clamp(320, 8192) & !1;
+                self.cfg.vr_height = vr_height.clamp(320, 8192) & !1;
+                self.cfg.vr_fps = vr_fps.clamp(30, 144);
+                if self.active_vr.is_none() {
+                    self.apply_cfg_to_vr_driver();
+                } else {
+                    self.vr_config_dirty = true;
+                }
+                info!(
+                    dpvr = self.cfg.dpvr_mode,
+                    dp_mode = self.cfg.effective_dp_mode(),
+                    w = self.vr_driver_width,
+                    h = self.vr_driver_height,
+                    fps = self.vr_driver_fps,
+                    deferred = self.vr_config_dirty,
+                    "updated live VR/DP-VR session config"
+                );
             }
         }
         Ok(())
@@ -1523,27 +1634,40 @@ impl PeerSession {
             }
             event_types::INITIALIZE_STEAMVR_DRIVER_REQ => {
                 let req = InitializeSteamVrDriverRequest::decode(em.contents.as_slice())?;
-                if req.width > 0 {
-                    self.vr_driver_width = (req.width as u32).clamp(320, 8192) & !1;
+                if self.cfg.dpvr_mode {
+                    let (dp_w, dp_h) = self.cfg.effective_vr_resolution();
+                    self.vr_driver_width = dp_w;
+                    self.vr_driver_height = dp_h;
+                    self.vr_driver_fps = 90;
+                } else {
+                    if req.width > 0 {
+                        self.vr_driver_width = (req.width as u32).clamp(320, 8192) & !1;
+                    }
+                    if req.height > 0 {
+                        self.vr_driver_height = (req.height as u32).clamp(320, 8192) & !1;
+                    }
+                    if req.frame_rate > 0 {
+                        self.vr_driver_fps = (req.frame_rate as u32).clamp(30, 144);
+                    }
                 }
-                if req.height > 0 {
-                    self.vr_driver_height = (req.height as u32).clamp(320, 8192) & !1;
-                }
-                if req.frame_rate > 0 {
-                    self.vr_driver_fps = (req.frame_rate as u32).clamp(30, 144);
-                }
+                let dp_mode = self.cfg.effective_dp_mode();
+                self.vr_config_dirty = false;
                 self.vr_hub.set_refresh_rate(self.vr_driver_fps as f32);
                 self.vr_hub
                     .set_render_resolution(self.vr_driver_width, self.vr_driver_height);
-                let _ = write_driver_display_config(
+                self.vr_hub.set_dp_mode(dp_mode, self.cfg.dpvr_rotation);
+                let _ = write_driver_full_config(
                     self.vr_driver_width,
                     self.vr_driver_height,
                     self.vr_driver_fps,
+                    dp_mode,
+                    self.cfg.dpvr_rotation,
                 );
                 info!(
                     w = self.vr_driver_width,
                     h = self.vr_driver_height,
                     fps = self.vr_driver_fps,
+                    dp_mode,
                     "InitializeSteamVRDriverRequest"
                 );
                 let resp = InitializeSteamVrDriverResponse {
@@ -1552,7 +1676,8 @@ impl PeerSession {
                     width: self.vr_driver_width as i32,
                     height: self.vr_driver_height as i32,
                     frame_rate: self.vr_driver_fps as i32,
-                    half_frame_rate_flag: self.cfg.asw_enabled || req.half_frame_rate_flag,
+                    half_frame_rate_flag: !self.cfg.dpvr_mode
+                        && (self.cfg.asw_enabled || req.half_frame_rate_flag),
                 };
                 self.reply_event(
                     reply_req_id,
@@ -1614,7 +1739,7 @@ impl PeerSession {
                 )
                 .await?;
                 if resp.result.as_ref().map(|r| r.result_code == 0).unwrap_or(false) {
-                    if self.cfg.asw_enabled {
+                    if self.cfg.asw_enabled && !self.cfg.dpvr_mode {
                         let _ = self
                             .send_switch_notify(
                                 event_types::CHANGE_HALF_FRAME_RATE_FLAG,
@@ -1655,13 +1780,19 @@ impl PeerSession {
             }
             event_types::CHANGE_FRAME_RATE => {
                 if let Ok(ev) = ChangeFrameRateEvent::decode(em.contents.as_slice()) {
-                    if ev.frame_rate > 0 {
+                    if self.cfg.dpvr_mode {
+                        self.vr_driver_fps = 90;
+                        self.vr_hub.set_refresh_rate(90.0);
+                        info!(requested = ev.frame_rate, "ignoring ChangeFrameRateEvent in DP-VR mode (pinned to 90Hz)");
+                    } else if ev.frame_rate > 0 {
                         self.vr_driver_fps = (ev.frame_rate as u32).clamp(30, 144);
                         self.vr_hub.set_refresh_rate(self.vr_driver_fps as f32);
-                        let _ = write_driver_display_config(
+                        let _ = write_driver_full_config(
                             self.vr_driver_width,
                             self.vr_driver_height,
                             self.vr_driver_fps,
+                            0,
+                            self.cfg.dpvr_rotation,
                         );
                         info!(fps = self.vr_driver_fps, "VR frame rate updated");
                     }
@@ -2105,6 +2236,94 @@ impl PeerSession {
             }),
         }];
 
+        // Official PICO DP-VR Direct Mode: zero video streams over USB/LAN!
+        // Video travels directly over DisplayPort 1.4+DSC (5176x2804@90Hz) inside driver_pico_linux.so.
+        if self.cfg.dpvr_mode {
+            let (dp_w, dp_h) = self.cfg.effective_vr_resolution();
+            let dp_mode = self.cfg.effective_dp_mode();
+            self.vr_driver_width = dp_w;
+            self.vr_driver_height = dp_h;
+            self.vr_driver_fps = 90;
+            self.vr_hub.set_render_resolution(dp_w, dp_h);
+            self.vr_hub.set_refresh_rate(90.0);
+            self.vr_hub.set_dp_mode(dp_mode, self.cfg.dpvr_rotation);
+            let _ = write_driver_full_config(
+                dp_w,
+                dp_h,
+                90,
+                dp_mode,
+                self.cfg.dpvr_rotation,
+            );
+
+            let pending_audio = match self.prepare_audio_streams() {
+                Ok(a) => a,
+                Err(e) => {
+                    self.vr_event_channel = None;
+                    for ch in owned_channels {
+                        self.channel_roles.remove(&ch);
+                    }
+                    return Err(e);
+                }
+            };
+
+            let session_param = SessionParam {
+                session_id: Uuid::new_v4().to_string().into_bytes(),
+                description: b"steamvr".to_vec(),
+                connection_type: conn_type,
+                audio_streams: pending_audio.streams.clone(),
+                video_streams: Vec::new(), // DP session must not negotiate video streams
+                event_streams,
+                udp_probe: None,
+            };
+
+            let set_req = SetStreamingSessionParamRequest {
+                request_id: Uuid::new_v4().to_string().into_bytes(),
+                content_type: content_type as i32,
+                session_param: Some(session_param),
+                config_json: self.cfg.default_config_json().into_bytes(),
+                audio_config: Vec::new(),
+            };
+            if let Err(e) = self
+                .send_switch_request(event_types::SET_STREAMING_SESSION_PARAM_REQ, &set_req)
+                .await
+            {
+                self.vr_event_channel = None;
+                for ch in owned_channels {
+                    self.channel_roles.remove(&ch);
+                }
+                self.rollback_pending_audio(&pending_audio);
+                return Err(e);
+            }
+
+            self.activate_pending_audio(pending_audio);
+            self.active_vr = Some(ActiveStreamGroup {
+                stop_tx,
+                channels: owned_channels,
+            });
+            self.update_connected_status();
+            push_runtime_log(
+                &self.status,
+                format!(
+                    "DP-VR Direct Mode started (dpMode={dp_mode}, render={}x{} -> DP 5176x2804@90Hz, video_streams=0)",
+                    dp_w, dp_h
+                ),
+            );
+            return Ok(());
+        }
+
+        // Non-DP-VR streaming mode: explicitly clear any prior DP-VR mode in hub & driver config.
+        self.vr_hub.set_dp_mode(0, self.cfg.dpvr_rotation);
+        self.vr_hub
+            .set_render_resolution(self.vr_driver_width, self.vr_driver_height);
+        self.vr_hub.set_refresh_rate(self.vr_driver_fps as f32);
+        let _ = write_driver_full_config(
+            self.vr_driver_width,
+            self.vr_driver_height,
+            self.vr_driver_fps,
+            0,
+            self.cfg.dpvr_rotation,
+        );
+
         // Allocate dual-eye video channels: "left_eye" & "right_eye" (verified from BuildSteamVRVideoStreamParam!)
         let clamped_vr_bitrate = self
             .cfg
@@ -2445,6 +2664,9 @@ impl PeerSession {
             if self.peer_connected {
                 self.update_connected_status();
             }
+        }
+        if self.vr_config_dirty {
+            self.apply_cfg_to_vr_driver();
         }
     }
 }
