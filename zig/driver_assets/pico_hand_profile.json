@@ -1,0 +1,44 @@
+{
+  "jsonid": "input_profile",
+  "controller_type": "pico_hand",
+  "device_class": "TrackedDeviceClass_Controller",
+  "resource_root": "pico_linux",
+  "driver_name": "pico_linux",
+  "hand_priority": -1,
+  "legacy_binding": "{vrlink}/input/legacy_bindings_svl_hand_interaction_augmented.json",
+  "remapping": "{pico_linux}/input/pico_hand_remapping.json",
+  "input_bindingui_mode": "controller_handed",
+  "should_show_binding_errors": true,
+  "input_bindingui_left": {
+    "image": "{vrlink}/icons/handtracking_left.svg"
+  },
+  "input_bindingui_right": {
+    "image": "{vrlink}/icons/handtracking_right.svg"
+  },
+  "input_source": {
+    "/input/trigger": { "type": "trigger", "value": true, "click": true, "touch": true, "order": 0 },
+    "/input/system": { "type": "button", "click": true, "side": "left" },
+    "/input/index_pinch": { "type": "trigger", "value": true, "click": true, "order": 1 },
+    "/input/middle_pinch": { "type": "trigger", "value": true, "click": true, "order": 2 },
+    "/input/ring_pinch": { "type": "trigger", "value": true, "click": true, "order": 3 },
+    "/input/pinky_pinch": { "type": "trigger", "value": true, "click": true, "order": 4 },
+    "/input/grip": { "type": "trigger", "value": true, "click": true, "order": 5 },
+    "/input/index_point": { "type": "trigger", "touch": true, "order": 6 },
+    "/input/skeleton/left": { "type": "skeleton", "side": "left", "skeleton": "/skeleton/hand/left" },
+    "/input/skeleton/right": { "type": "skeleton", "side": "right", "skeleton": "/skeleton/hand/right" },
+    "/pose/raw": { "type": "pose" },
+    "/pose/grip": { "type": "pose" },
+    "/pose/tip": { "type": "pose" },
+    "/output/haptic": { "type": "vibration" }
+  },
+  "default_bindings": [
+    {
+      "app_key": "openvr.component.vrcompositor",
+      "binding_url": "vrcompositor_bindings_pico_hand.json"
+    },
+    {
+      "app_key": "steam.app.450390",
+      "binding_url": "{vrlink}/input/steam_app_450390_bindings_svl_hand_interaction_augmented.json"
+    }
+  ]
+}

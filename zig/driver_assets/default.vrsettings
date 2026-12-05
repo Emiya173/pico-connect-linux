@@ -1,0 +1,6 @@
+{
+  "driver_pico_linux": {
+    "enable": true,
+    "loadPriority": 100
+  }
+}

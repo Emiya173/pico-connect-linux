@@ -1,0 +1,43 @@
+{
+  "to_controller_type": "pico_hand",
+  "layouts": [
+    {
+      "priority": 95,
+      "from_controller_type": "oculus_touch",
+      "simulate_controller_type": true,
+      "simulate_render_model": "full",
+      "simulate_HMD": true,
+      "autoremappings": [
+        { "from": "/user/hand/right/input/trigger", "to": "/user/hand/right/input/trigger" },
+        { "from": "/user/hand/right/input/grip", "to": "/user/hand/right/input/grip" },
+        { "from": "/user/hand/right/input/b", "to": "/user/hand/right/input/pinky_pinch", "mirror": false },
+        { "from": "/user/hand/left/input/y", "to": "/user/hand/left/input/pinky_pinch", "mirror": false }
+      ]
+    },
+    {
+      "priority": 90,
+      "from_controller_type": "knuckles",
+      "simulate_controller_type": true,
+      "simulate_render_model": "full",
+      "simulate_HMD": true,
+      "autoremappings": [
+        { "from": "/user/hand/right/input/trigger", "to": "/user/hand/right/input/trigger" },
+        { "from": "/user/hand/right/input/grip", "to": "/user/hand/right/input/grip" },
+        { "from": "/user/hand/right/input/b", "to": "/user/hand/right/input/pinky_pinch", "mirror": false },
+        { "from": "/user/hand/left/input/b", "to": "/user/hand/left/input/pinky_pinch", "mirror": false }
+      ]
+    },
+    {
+      "priority": 80,
+      "from_controller_type": "hand_interaction_ext",
+      "simulate_controller_type": false,
+      "simulate_render_model": "full",
+      "simulate_HMD": false,
+      "autoremappings": [
+        { "from": "/user/hand/right/input/pinch_ext", "to": "/user/hand/right/input/index_pinch" },
+        { "from": "/user/hand/right/input/aim_activate_ext", "to": "/user/hand/right/input/index_point" },
+        { "from": "/user/hand/right/input/grasp_ext", "to": "/user/hand/right/input/grip" }
+      ]
+    }
+  ]
+}

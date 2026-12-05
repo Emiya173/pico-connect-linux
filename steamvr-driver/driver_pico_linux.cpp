@@ -60,7 +60,7 @@ constexpr size_t kShmTotalSize = kShmHeaderSize + kShmSlotCapacity;
 constexpr size_t kHandJointCount = 26;
 constexpr size_t kOpenVrBoneCount = 31;
 
-// Must match `BridgeHandData` in `src/vr/steamvr_bridge.rs` (792 bytes).
+// Must match `Hand` in `zig/host_tracking.zig` (792 bytes).
 struct BridgeHandData {
     uint32_t active;
     uint32_t aim_valid;
@@ -78,7 +78,7 @@ struct BridgeHandData {
 };
 static_assert(sizeof(BridgeHandData) == 792, "BridgeHandData must be 792 bytes");
 
-// Must match `BridgeTrackingPacket` in `src/vr/steamvr_bridge.rs` (1896 bytes).
+// Must match `Packet` in `zig/host_tracking.zig` (1896 bytes).
 struct BridgeTrackingPacket {
     uint32_t magic;
     uint32_t version;
@@ -128,7 +128,7 @@ struct BridgeTrackingPacket {
 static_assert(sizeof(BridgeTrackingPacket) == 1896, "BridgeTrackingPacket must be 1896 bytes");
 
 // Wire header sent over `vr-encoded.sock` (followed immediately by `payload_len` NAL/OBU bytes).
-// Must match `EncodedEyePacketHeader` in `src/vr/steamvr_bridge.rs` (104 bytes).
+// Must match `Header` in `zig/encoded_eye.zig` (104 bytes).
 struct EncodedEyePacketHeader {
     uint32_t magic;
     uint32_t eye;           // 0 = left_eye, 1 = right_eye
@@ -4238,7 +4238,9 @@ public:
         auto* inp = vr::VRDriverInput();
         inp->CreateScalarComponent(prop_container_, "/input/trigger/value", &trigger_val_,
                                    vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided);
+        inp->CreateBooleanComponent(prop_container_, "/input/trigger/click", &trigger_click_);
         inp->CreateBooleanComponent(prop_container_, "/input/trigger/touch", &trigger_touch_);
+        if (is_left_) inp->CreateBooleanComponent(prop_container_, "/input/system/click", &system_click_);
         auto rc_val = inp->CreateScalarComponent(prop_container_, "/input/index_pinch/value", &index_pinch_,
                                                  vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided);
         auto rc_clk = inp->CreateBooleanComponent(prop_container_, "/input/index_pinch/click", &index_pinch_click_);
@@ -4463,6 +4465,8 @@ public:
 
         const bool aim_ok = (hand.aim_valid & 1u) != 0;
         inp->UpdateScalarComponent(trigger_val_, idx_v, 0.0);
+        inp->UpdateBooleanComponent(trigger_click_, idx_c, 0.0);
+        if (is_left_) inp->UpdateBooleanComponent(system_click_, (hand.aim_valid & 2u) != 0, 0.0);
         // Keep `/input/trigger/touch` active while aiming or pinching so WayVR (`movemouse`)
         // and Oculus-remapped overlays track the laser cursor continuously!
         inp->UpdateBooleanComponent(trigger_touch_, aim_ok || idx_v >= 0.10f, 0.0);
@@ -4528,7 +4532,7 @@ private:
     OneEuroPoseFilter joint_filters_[kHandJointCount]{};
     BridgeHandData smoothed_hand_{};
 
-    vr::VRInputComponentHandle_t trigger_val_{}, trigger_touch_{};
+    vr::VRInputComponentHandle_t trigger_val_{}, trigger_click_{}, trigger_touch_{};
     vr::VRInputComponentHandle_t index_pinch_{}, middle_pinch_{}, ring_pinch_{}, pinky_pinch_{};
     vr::VRInputComponentHandle_t index_pinch_click_{}, middle_pinch_click_{}, ring_pinch_click_{}, pinky_pinch_click_{};
     vr::VRInputComponentHandle_t grip_val_{}, grip_click_{}, index_point_{}, system_click_{}, haptic_{};

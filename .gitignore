@@ -1,4 +1,3 @@
-/target
 /steamvr-driver/build
 /result
 /result-*
@@ -7,3 +6,7 @@
 *.swo
 *~
 .DS_Store
+
+/.zig-cache
+/zig-out
+__pycache__/

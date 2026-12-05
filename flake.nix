@@ -1,5 +1,5 @@
 {
-  description = "Open-source PICO Connect (v20.6.7) for Linux — primarily built for PICO Space Pro (DP-VR Direct Mode, SteamVR, Hand/Face/Eye Tracking, Wayland PCH & GUI)";
+  description = "Open-source PICO Connect (v20.6.7) for Linux — primarily built for PICO Space Pro (DP-VR Direct Mode, SteamVR, Hand/Face/Eye Tracking, Wayland PCH)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -16,41 +16,25 @@
       mkPicoConnect = pkgs':
         let
           lib = pkgs'.lib;
-          guiLibs = with pkgs'; [
-            libGL
-            libxkbcommon
-            wayland
-            libx11
-            libxcursor
-            libxi
-            libxrandr
-            fontconfig
-            vulkan-loader
-          ];
           runtimeBins = with pkgs'; [
             ffmpeg-full
             pipewire
             pulseaudio
             xdg-utils
+            wlr-randr
+            wf-recorder
+            xrandr
             procps
             gst_all_1.gstreamer
           ];
           gstPluginPath = lib.makeSearchPath "lib/gstreamer-1.0" (with pkgs'; [
             pipewire
-            gst_all_1.gstreamer
+            gst_all_1.gstreamer.out
             gst_all_1.gst-plugins-base
             gst_all_1.gst-plugins-good
             gst_all_1.gst-plugins-bad
+            gst_all_1.gst-plugins-ugly
           ]);
-          desktopItem = pkgs'.makeDesktopItem {
-            name = "pico-connect-gui";
-            desktopName = "PICO Connect Linux";
-            genericName = "VR & Desktop Streaming Host";
-            comment = "Linux PICO Connect (v20.6.7) Desktop, SteamVR Direct-Mode, DP-VR & Face/Eye Tracking";
-            exec = "pico-connect-gui";
-            icon = "video-display";
-            categories = [ "Game" "Utility" "Network" ];
-          };
           src = lib.cleanSourceWith {
             src = ./.;
             filter = path: type:
@@ -58,81 +42,82 @@
                 base = baseNameOf (toString path);
                 rel = lib.removePrefix (toString ./. + "/") (toString path);
               in
-              !(base == "target"
+              !(builtins.elem base [ "zig-out" ".zig-cache" ]
                 || base == ".git"
                 || rel == "steamvr-driver/build"
                 || lib.hasPrefix "steamvr-driver/build/" rel);
           };
         in
-        pkgs'.rustPlatform.buildRustPackage {
+        pkgs'.stdenv.mkDerivation {
           pname = "pico-connect-linux";
           version = "0.0.1";
 
           inherit src;
 
-          cargoLock = {
-            lockFile = ./Cargo.lock;
-          };
-
           nativeBuildInputs = with pkgs'; [
+            zig
+            (python3.withPackages (p: [ p.protobuf ]))
             protobuf
             pkg-config
             makeWrapper
           ];
 
-          buildInputs = guiLibs ++ (with pkgs'; [
+          buildInputs = with pkgs'; [
+            gst_all_1.gstreamer
+            gst_all_1.gst-plugins-base
+            glib
+            systemd
+            libei
+            avahi
+            libdrm
+            curl
             openvr
             vulkan-headers
             libusb1
-          ]);
+          ];
 
           PROTOC = "${pkgs'.protobuf}/bin/protoc";
+          OPENVR_INCLUDE = "${pkgs'.openvr}/include/openvr";
+          VULKAN_INCLUDE = "${pkgs'.vulkan-headers}/include";
 
-          # Build C++ SteamVR OpenVR Direct-Mode + DP-VR driver & optional Vulkan capture layer
-          postBuild = ''
-            OPENVR_INCLUDE="${pkgs'.openvr}/include/openvr" \
-            VULKAN_INCLUDE="${pkgs'.vulkan-headers}/include" \
-            bash ./steamvr-driver/build.sh
+          buildPhase = ''
+            runHook preBuild
+            export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-cache"
+            zig build -Doptimize=safe -j"$NIX_BUILD_CORES"
+            runHook postBuild
           '';
 
-          # Network/loopback tests are verified via `cargo test`; skip sandbox-sensitive E2E in Nix build
-          doCheck = false;
+          nativeCheckInputs = [ pkgs'.ffmpeg-full pkgs'.dbus ];
+          doCheck = true;
+          checkPhase = ''
+            runHook preCheck
+            export GST_PLUGIN_SYSTEM_PATH_1_0="${gstPluginPath}"
+            zig build test-protocol -Doptimize=safe -j"$NIX_BUILD_CORES"
+            python3 tests/driver_install.py zig-out/bin/pico-connect-linux
+            runHook postCheck
+          '';
 
-          postInstall = ''
-            mkdir -p $out/share/pico-connect-linux $out/share/applications
-            install -m755 steamvr-driver/build/driver_pico_linux.so $out/share/pico-connect-linux/
-            install -m755 steamvr-driver/build/libpico_vulkan_layer.so $out/share/pico-connect-linux/
-            cp ${desktopItem}/share/applications/*.desktop $out/share/applications/
-
-            for bin in pico-connect-linux pico-connect-gui; do
-              wrapProgram "$out/bin/$bin" \
-                --set PICO_CONNECT_DRIVER_DIR "$out/share/pico-connect-linux" \
-                --set PICO_CONNECT_CJK_FONT "${pkgs'.wqy_microhei}/share/fonts/truetype/wqy-microhei.ttc" \
-                --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : "${gstPluginPath}" \
-                --prefix LD_LIBRARY_PATH : "/run/opengl-driver/lib:${lib.makeLibraryPath guiLibs}" \
-                --prefix PATH : "${lib.makeBinPath runtimeBins}"
-            done
+          installPhase = ''
+            runHook preInstall
+            install -Dm755 zig-out/bin/pico-connect-linux "$out/bin/pico-connect-linux"
+            mkdir -p "$out/share/pico-connect-linux"
+            install -m755 zig-out/lib/{driver_pico_linux,libpico_vulkan_layer}.so "$out/share/pico-connect-linux/"
+            wrapProgram "$out/bin/pico-connect-linux" \
+              --set PICO_CONNECT_DRIVER_DIR "$out/share/pico-connect-linux" \
+              --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : "${gstPluginPath}" \
+              --prefix LD_LIBRARY_PATH : "/run/opengl-driver/lib" \
+              --prefix PATH : "${lib.makeBinPath runtimeBins}"
+            runHook postInstall
           '';
 
           meta = with lib; {
-            description = "Open-source PICO Connect (v20.6.7) for Linux — DP-VR Direct Mode, SteamVR, Hand/Face/Eye Tracking & GUI";
+            description = "Open-source PICO Connect (v20.6.7) for Linux — DP-VR Direct Mode, SteamVR, Hand/Face/Eye Tracking";
             license = licenses.agpl3Plus;
             platforms = [ "x86_64-linux" ];
-            mainProgram = "pico-connect-gui";
+            mainProgram = "pico-connect-linux";
           };
         };
 
-      guiLibs = with pkgs; [
-        libGL
-        libxkbcommon
-        wayland
-        libx11
-        libxcursor
-        libxi
-        libxrandr
-        fontconfig
-        vulkan-loader
-      ];
     in
     {
       packages.${system} = rec {
@@ -146,7 +131,7 @@
         in
         {
           options.programs.pico-connect-linux = {
-            enable = lib.mkEnableOption "PICO Connect Linux server, GUI & SteamVR Direct-Mode driver";
+            enable = lib.mkEnableOption "PICO Connect Linux server and SteamVR Direct-Mode driver";
 
             package = lib.mkOption {
               type = lib.types.package;
@@ -163,7 +148,7 @@
             tcpPort = lib.mkOption {
               type = lib.types.port;
               default = 56137;
-              description = "Default TCP service port advertised to PICO headsets (must match CLI --port / GUI bind port).";
+              description = "Default TCP service port advertised to PICO headsets (must match CLI --port).";
             };
 
             enableUdevRules = lib.mkOption {
@@ -197,11 +182,20 @@
 
       devShells.${system}.default = pkgs.mkShell {
         packages = with pkgs; [
-          rustc
-          cargo
-          rustfmt
-          clippy
-          gcc
+          curl
+          (python3.withPackages (p: [ p.protobuf p.dnspython ]))
+          zig
+          libdrm
+          pulseaudio
+          wlr-randr
+          wf-recorder
+          xrandr
+          libei
+          systemd
+          iproute2
+          util-linux
+          avahi
+          dbus
           pkg-config
           protobuf
           openvr
@@ -216,14 +210,11 @@
           gst_all_1.gst-plugins-ugly
           gst_all_1.gst-libav
           libusb1
-          noto-fonts-cjk-sans-static
-          wqy_microhei
-        ] ++ guiLibs;
+        ];
 
         PROTOC = "${pkgs.protobuf}/bin/protoc";
         OPENVR_INCLUDE = "${pkgs.openvr}/include/openvr";
         VULKAN_INCLUDE = "${pkgs.vulkan-headers}/include";
-        LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath guiLibs;
       };
     };
 }
