@@ -8,10 +8,16 @@
   outputs = { self, nixpkgs }:
     let
       system = "x86_64-linux";
-      pkgs = import nixpkgs {
-        inherit system;
-        config.allowUnfree = true;
-      };
+      pkgs = import nixpkgs { inherit system; };
+
+      # pkgconf follows GStreamer and GLib's Requires.private when Zig requests C flags.
+      mediaPcDeps = p: with p; [
+        libsysprof-capture
+        pcre2
+        libunwind
+        elfutils
+        orc
+      ];
 
       mkPicoConnect = pkgs':
         let
@@ -58,7 +64,7 @@
             zig
             (python3.withPackages (p: [ p.protobuf ]))
             protobuf
-            pkg-config
+            pkgconf
             makeWrapper
           ];
 
@@ -74,7 +80,7 @@
             openvr
             vulkan-headers
             libusb1
-          ];
+          ] ++ mediaPcDeps pkgs';
 
           PROTOC = "${pkgs'.protobuf}/bin/protoc";
           OPENVR_INCLUDE = "${pkgs'.openvr}/include/openvr";
@@ -196,7 +202,7 @@
           util-linux
           avahi
           dbus
-          pkg-config
+          pkgconf
           protobuf
           openvr
           vulkan-headers
@@ -210,7 +216,7 @@
           gst_all_1.gst-plugins-ugly
           gst_all_1.gst-libav
           libusb1
-        ];
+        ] ++ mediaPcDeps pkgs;
 
         PROTOC = "${pkgs.protobuf}/bin/protoc";
         OPENVR_INCLUDE = "${pkgs.openvr}/include/openvr";
