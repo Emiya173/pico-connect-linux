@@ -14,6 +14,7 @@ pub const Options = extern struct {
     codec: CodecArg = .h265,
     encoder: EncoderArg = .auto,
     capture: CaptureArg = .auto,
+    select_displays: bool = false,
     package: PackageArg = .dynamic_extension,
     desktop_fps: u32 = 60,
     desktop_bitrate: u32 = 25_000,

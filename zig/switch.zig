@@ -59,7 +59,9 @@ fn peerReply(op: Operation, p: *const Peer, w: Writer) !void {
     switch (op) {
         .permission => {
             const app = p.app orelse return error.MissingApp;
-            var info: T("PICOConnectAppInfo") = .{ .app_version_code = 10, .app_version_name = "20.6.7.8", .platform_type = app.platform.slice(), .platform_version_name = local.device_version, .device_id = local.device_id, .cpu_model = app.cpu.slice(), .memory_size = app.memory.slice(), .graphics_card = app.gpu.slice() };
+            const os = app.platform.slice();
+            const platform = if (std.ascii.eqlIgnoreCase(os, "Windows")) "win32" else if (std.ascii.eqlIgnoreCase(os, "macOS") or std.ascii.eqlIgnoreCase(os, "Darwin")) "darwin" else os;
+            var info: T("PICOConnectAppInfo") = .{ .app_version_code = 10, .app_version_name = "20.6.7.8", .platform_type = platform, .platform_version_name = local.device_version, .device_id = local.device_id, .cpu_model = app.cpu.slice(), .memory_size = app.memory.slice(), .graphics_card = app.gpu.slice() };
             try w.send("ApplyConnectPermission", .{ .result = &result, .device_info = &local, .connection_type = conn, .state_type = .kPICOConnectStateIdle, .app_info = &info, .config_json_string = app.config.slice() });
         },
         .connect => {

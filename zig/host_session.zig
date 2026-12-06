@@ -47,6 +47,7 @@ const Records = struct {
     items: std.ArrayList(View) = .empty,
     filter: []const u8 = "",
     index: usize = 0,
+    monitors: ?*const displays.Monitors = null,
     failed: bool = false,
     fn append(ctx: *anyopaque, v: View) callconv(.c) bool {
         const r: *Records = @ptrCast(@alignCast(ctx));
@@ -63,15 +64,17 @@ const Records = struct {
         const r: *Records = @ptrCast(@alignCast(ctx));
         if (rec.managed) return;
         r.index += 1;
-        const id = std.fmt.allocPrint(r.allocator, "{d}", .{r.index}) catch {
+        const number = if (r.monitors) |m| m.idFor(name[0..n]) orelse return else r.index;
+        const id = std.fmt.allocPrint(r.allocator, "{d}", .{number}) catch {
             r.failed = true;
             return;
         };
         if (r.filter.len != 0 and !std.mem.eql(u8, id, r.filter)) return;
         const g = rec.geometry;
+        const origin = if (r.monitors) |m| m.origin else [2]f64{ 0, 0 };
         var res: T("Resolution") = .{ .width = @floatFromInt(g.width), .height = @floatFromInt(g.height), .scale = 1 };
         // Desktop capture uses compositor-oriented pixels, as do the dimensions above.
-        var info: T("DisplayInfo") = .{ .display_id = id, .display_name = name[0..n], .main_display = g.primary, .connected = true, .capturable = true, .display_type = .kDisplayTypePhysical, .current_resolution = &res, .refresh_rate_khz = g.refresh_mhz, .origin_x = @floatCast(rec.origin_x), .origin_y = @floatCast(rec.origin_y) };
+        var info: T("DisplayInfo") = .{ .display_id = id, .display_name = name[0..n], .main_display = if (r.monitors) |m| m.primary == number else g.primary, .connected = true, .capturable = true, .display_type = .kDisplayTypePhysical, .current_resolution = &res, .refresh_rate_khz = g.refresh_mhz, .origin_x = @floatCast(rec.origin_x - origin[0]), .origin_y = @floatCast(rec.origin_y - origin[1]) };
         info.resolution_list.append(r.allocator, res) catch {
             r.failed = true;
             return;
@@ -140,6 +143,8 @@ pub const Session = struct {
     vr_requested: bool = false,
     driver_seen: bool = false,
     input_fd: c_int = -1,
+    input_retry_at: i64 = 0,
+    start_pch: bool = false,
     pointer_layout: std.ArrayList(@import("portal_layout.zig").Display) = .empty,
     physical_count: usize = 0,
     pch: ?*@import("host_pch.zig").Pch = null,
@@ -183,10 +188,10 @@ pub const Session = struct {
     fn stopVideo(s: *Session) void {
         for (s.screens.items) |screen| if (screen.worker) |worker| worker.stop();
         s.screens.clearRetainingCapacity();
-        if (s.monitors) |monitors| monitors.close();
-        s.monitors = null;
         if (s.pch) |p| p.stop();
         s.pch = null;
+        s.start_pch = false;
+        input.setHandover(&s.handover, false);
         if (s.driver) |d| d.idle();
         if (s.media_worker) |m| m.stop();
         s.media_worker = null;
@@ -202,6 +207,17 @@ pub const Session = struct {
         try s.sendLink(.connect, 0);
     }
     pub fn tick(s: *Session) !void {
+        if (s.start_pch) {
+            s.start_pch = false;
+            if (s.pch) |p| p.stop();
+            s.pch = null;
+            s.refreshPointerLayout();
+            s.pch = @import("host_pch.zig").Pch.start(s.conn, s.remote, s.grant_peer, s.pointer_layout.items) catch |err| blk: {
+                std.log.warn("could not start desktop edge capture: {s}", .{@errorName(err)});
+                break :blk null;
+            };
+        }
+        if (s.pch) |p| if (p.layout_changed.swap(false, .acq_rel)) s.refreshPointerLayout();
         const driver_connected = s.features().connected;
         if (s.connected and driver_connected != s.driver_seen) {
             var batch = Batch.init();
@@ -237,6 +253,8 @@ pub const Session = struct {
             try b.flush(s, 0);
             switch (u.effect.action) {
                 .connected => {
+                    if (u.effect.has_device and s.grant_peer == null)
+                        s.grant_peer = @import("portal_grant.zig").device(u.effect.device_id.slice());
                     if (!s.connected) {
                         try s.sendLink(.announce, 0);
                         std.log.info("headset service handshake complete", .{});
@@ -246,7 +264,10 @@ pub const Session = struct {
                 .disconnected, .refused => return error.PeerClosed,
                 else => {},
             }
-            if (u.release != 0 and u.release == s.remote) s.remote = 1;
+            if (u.release != 0 and u.release == s.remote) {
+                s.remote = 1;
+                if (s.pch) |p| p.channel.store(s.remote, .release);
+            }
             if (u.allocate != 0) {
                 s.remote = u.allocate;
                 if (s.pch) |p| p.channel.store(s.remote, .release);
@@ -377,10 +398,10 @@ pub const Session = struct {
                 if (v.id == screen.display) break v;
             } else null;
             if (virt == null and screen.display >= 10001) return error.UnknownVirtualDisplay;
-            if (virt == null and s.monitors == null and (s.opts.capture == .pipewire or (s.opts.capture == .auto and media.env("WAYLAND_DISPLAY").len > 0))) s.monitors = try displays.Monitors.start(s.grant_peer);
             screen.worker = try media.Media.start(s.conn, s.opts, screen.format, false, s.backend(), screen.display, s.monitors, virt);
         }
-        if (!s.opts.no_pch and s.pch == null and media.env("WAYLAND_DISPLAY").len > 0) s.pch = @import("host_pch.zig").Pch.start(s.conn, s.remote, s.grant_peer) catch null;
+        s.prepareInput();
+        if (!s.opts.no_pch and s.pch == null and media.env("WAYLAND_DISPLAY").len > 0) s.start_pch = true;
         if (s.audio_worker == null) s.audio_worker = @import("host_audio.zig").Audio.start(s.conn) catch null;
     }
     fn event(s: *Session, bytes: []const u8, parts: events.Parts, wrapped: bool, id: u32, b: *Batch) !void {
@@ -397,7 +418,9 @@ pub const Session = struct {
                 const tag = @backingInt(action.op);
                 var hmd: sw.Identity = undefined;
                 const got = sw.readPeer(tag, body, &hmd);
-                if (action.op == .connect) s.grant_peer = if (got == 1) @import("portal_grant.zig").device(hmd.id.slice()) else null;
+                if ((action.op == .permission or action.op == .connect) and got == 1) {
+                    if (@import("portal_grant.zig").device(hmd.id.slice())) |id_hash| s.grant_peer = id_hash;
+                }
                 const p = sw.Peer{ .host = info, .app = &app, .hmd = if (got == 1) &hmd else null, .connection = s.connType(), .accepted = true };
                 if (!sw.reply(tag, body, if (tag < 3) &p else null, if (s.offered_vr and s.offer_len > 0) 3 else if (s.features().connected) 2 else 1, wrapped, id, b, Batch.reserve)) return;
                 if (action.op == .disconnect or action.op == .stop_driver) {
@@ -440,7 +463,17 @@ pub const Session = struct {
                 }
                 var effect: input.PchEffect = undefined;
                 _ = input.peerHandover(&s.handover, name, body, &effect, b, Batch.reserve);
-                if (effect == .release or effect == .unfocused or effect == .disabled) if (s.pch) |p| p.giveBack();
+                if (effect == .enabled and s.screens.items.len != 0 and !s.opts.no_pch and media.env("WAYLAND_DISPLAY").len > 0) {
+                    if (s.pch == null or s.pch.?.finished.load(.acquire)) s.start_pch = true;
+                }
+                if (s.pch) |p| switch (effect) {
+                    .unfocused => {
+                        const req = try messages.decode(T("PCHRequestEvent"), b.arena.allocator(), body.slice());
+                        if (!p.giveBackAt(req.cursor_screen_object_id, req.mouse_position_x, req.mouse_position_y, s.pointer_layout.items, false)) p.giveBack();
+                    },
+                    .release, .disabled => p.giveBack(),
+                    else => {},
+                };
             },
             .other => {
                 if (std.mem.eql(u8, name.slice(), "SetStreamingSessionParamResponse") and s.offer_len > 0) {
@@ -453,34 +486,61 @@ pub const Session = struct {
                     if (now - s.last_stats >= 30000) {
                         const stats = try messages.decode(T("UpdateDesktopStreamingStatisticsEvent"), b.arena.allocator(), body.slice());
                         std.log.info("headset desktop stats fps={d} bitrate={d} kbps delay={d}", .{ stats.frame_rate, stats.bitrate_kbps, stats.total_delay });
+                        for (stats.video_stream_stats.items) |stream| {
+                            std.log.info("headset desktop stream {d}x{d} fps={d} bitrate={d} kbps", .{ stream.width, stream.height, stream.frame_rate, stream.bitrate_kbps });
+                        }
                         s.last_stats = now;
                     }
                 } else if (inputKinds.get(name.slice())) |kind| {
+                    if (s.screens.items.len == 0 or s.offered_vr) return;
                     if (s.pch) |p| {
-                        if (p.active.load(.acquire)) {
-                            var cursor: @import("input.zig").Cursor = undefined;
-                            if (kind == 0 and input.handoverMotion(&s.handover, body.ptr, body.len, &cursor)) p.giveBackTo(cursor, s.pointer_layout.items);
-                            return;
+                        const active = p.active.load(.acquire);
+                        if (s.handover.active != active) input.setHandover(&s.handover, active);
+                        if (active) {
+                            var cursor: input.Cursor = undefined;
+                            if (try input.desktopPress(kind, body.slice(), b.arena.allocator())) |press| {
+                                if (!p.giveBackTo(press, s.pointer_layout.items, true)) return;
+                            } else {
+                                if (kind == 0 and input.handoverMotion(&s.handover, body.ptr, body.len, &cursor)) _ = p.giveBackTo(cursor, s.pointer_layout.items, false);
+                                return;
+                            }
                         }
                     }
-                    if (s.input_fd == -1) {
-                        const fd = std.os.linux.openat(std.os.linux.AT.FDCWD, "/dev/uinput", .{ .ACCMODE = .WRONLY, .CLOEXEC = true, .NONBLOCK = true }, 0);
-                        s.input_fd = -2;
-                        if (std.os.linux.errno(fd) == .SUCCESS) {
-                            if (input.setup(@intCast(fd)) == 0) s.input_fd = @intCast(fd) else _ = std.c.close(@intCast(fd));
-                        }
-                    }
-                    if (s.input_fd >= 0) input.dispatch(s.input_fd, kind, body.slice(), s.pointer_layout.items) catch {};
+                    s.prepareInput();
+                    if (s.input_fd >= 0) input.dispatch(s.input_fd, kind, body.slice(), s.pointer_layout.items) catch |err| {
+                        std.log.warn("desktop input {s}: {s}", .{ name.slice(), @errorName(err) });
+                    };
                 } else if (s.driver) |d| d.update(name.slice(), body.slice(), s.media_worker);
             },
         }
         try b.flush(s, if (wrapped) 1 else s.remote);
+    }
+    fn prepareInput(s: *Session) void {
+        if (s.input_fd >= 0) return;
+        const now = capture.millis();
+        if (now < s.input_retry_at) return;
+        s.input_retry_at = now + 5000;
+        const linux = std.os.linux;
+        const fd = linux.openat(linux.AT.FDCWD, "/dev/uinput", .{ .ACCMODE = .WRONLY, .CLOEXEC = true, .NONBLOCK = true }, 0);
+        if (linux.errno(fd) != .SUCCESS) {
+            std.log.warn("cannot open /dev/uinput for headset input: {t}", .{linux.errno(fd)});
+            return;
+        }
+        const rc = input.setup(@intCast(fd));
+        if (rc < 0) {
+            std.log.warn("cannot create headset input device: {t}", .{std.c.errno(rc)});
+            _ = std.c.close(@intCast(fd));
+            return;
+        }
+        s.input_fd = @intCast(fd);
+        std.log.info("headset desktop input device ready", .{});
     }
     fn pointerOutput(ctx: *anyopaque, name: [*]const u8, len: usize, r: *const outputs.Record) callconv(.c) void {
         const s: *Session = @ptrCast(@alignCast(ctx));
         const display = if (r.managed) for (s.virtuals.items) |v| {
             if (std.mem.eql(u8, v.name, name[0..len])) break v.id;
         } else return else blk: {
+            if (s.monitors) |m| break :blk m.idFor(name[0..len]) orelse 0;
             s.physical_count += 1;
             break :blk s.physical_count;
         };
@@ -490,19 +550,29 @@ pub const Session = struct {
         s.physical_count = 0;
         s.pointer_layout.clearRetainingCapacity();
         _ = outputs.readLayout(2, s, pointerOutput);
+        if (s.pch) |p| p.setDisplays(s.pointer_layout.items) catch std.log.warn("could not update pointer capture layout", .{});
+    }
+    fn canStream(s: *Session, display: usize) bool {
+        if (display >= 10001) {
+            for (s.virtuals.items) |v| if (v.id == display) return true;
+            return false;
+        }
+        if (s.monitors) |m| _ = m.source(display) catch return false;
+        return display != 0;
     }
     fn virtualRecord(r: *Records, v: *displays.Virtual) !void {
         const id = try std.fmt.allocPrint(r.allocator, "{d}", .{v.id});
         if (r.filter.len != 0 and !std.mem.eql(u8, r.filter, id)) return;
         var res: T("Resolution") = .{ .width = @floatFromInt(v.width), .height = @floatFromInt(v.height), .scale = 1 };
-        var info: T("DisplayInfo") = .{ .display_id = id, .origin_x = v.origin_x, .origin_y = v.origin_y, .display_name = v.name, .display_type = .kDisplayTypePICOVirtual, .connected = true, .capturable = true, .current_resolution = &res, .refresh_rate_khz = @intCast(v.fps * 1000) };
+        const origin = if (r.monitors) |m| m.origin else [2]f64{ 0, 0 };
+        var info: T("DisplayInfo") = .{ .display_id = id, .origin_x = v.origin_x - @as(f32, @floatCast(origin[0])), .origin_y = v.origin_y - @as(f32, @floatCast(origin[1])), .display_name = v.name, .display_type = .kDisplayTypePICOVirtual, .connected = true, .capturable = true, .current_resolution = &res, .refresh_rate_khz = @intCast(v.fps * 1000) };
         try info.resolution_list.append(r.allocator, res);
         try r.encode(&info);
     }
     fn desktopEvent(s: *Session, name: View, body: View, wrapped: bool, id: u32, b: *Batch) !void {
         const mem = b.arena.allocator();
         var args: Records = .{ .allocator = mem };
-        var result: Records = .{ .allocator = mem };
+        var result: Records = .{ .allocator = mem, .monitors = s.monitors };
         var req: desktop.Request = undefined;
         if (desktop.parse(name, body, &req, &args, Records.append) != 1) return;
         var failure: ?View = null;
@@ -511,7 +581,7 @@ pub const Session = struct {
                 result.filter = req.display.slice();
                 _ = outputs.readLayout(2, &result, Records.display);
                 for (s.virtuals.items) |v| try virtualRecord(&result, v);
-                if (result.failed or result.items.items.len == 0) failure = .from("Display unavailable");
+                if (result.failed or (req.op == .launch and result.items.items.len == 0)) failure = .from("Display unavailable");
             },
             .add => {
                 try s.virtuals.ensureUnusedCapacity(a, 1);
@@ -554,16 +624,25 @@ pub const Session = struct {
             },
             .start, .change => {
                 const Param = T("DisplayStreamingParam");
-                if (s.offered_vr) {
-                    s.vr_requested = false;
-                    s.stopVideo();
-                }
+                var accepted: usize = 0;
+                const default_id = if (s.monitors) |m| m.primary else 1;
                 for (0..@max(1, args.items.items.len)) |i| {
-                    var param = if (args.items.items.len == 0) Param{ .display_id = "1" } else try messages.decode(Param, mem, args.items.items[i].slice());
+                    var param = if (args.items.items.len == 0) Param{ .display_id = try std.fmt.allocPrint(mem, "{d}", .{default_id}) } else try messages.decode(Param, mem, args.items.items[i].slice());
                     const display = std.fmt.parseInt(usize, param.display_id, 10) catch {
                         failure = .from("Invalid display ID");
                         continue;
                     };
+                    if (!s.canStream(display)) {
+                        var reason = messages.schema.@"ps_rpc.Result"{ .result_code = -1, .description = "Display is not shared" };
+                        param.reason = &reason;
+                        try result.encode(&param);
+                        continue;
+                    }
+                    if (accepted == 0 and s.offered_vr) {
+                        s.vr_requested = false;
+                        s.stopVideo();
+                    }
+                    accepted += 1;
                     const res = param.resolution orelse &T("Resolution"){};
                     var fmt: capture.Format = undefined;
                     capture.negotiate(res.width, res.height, 0, 0, param.frame_rate, param.bitrate_kbps, s.opts.desktop_fps, s.opts.desktop_bitrate, &fmt);
@@ -577,7 +656,9 @@ pub const Session = struct {
                     try result.encode(&param);
                     try s.addScreen(display, .{ .codec = @backingInt(s.opts.codec), .packet = @backingInt(s.opts.package), .width = @intCast(fmt.width), .height = @intCast(fmt.height), .render_width = @intCast(fmt.width), .render_height = @intCast(fmt.height), .bitrate = @intCast(fmt.bitrate), .fps = @intCast(fmt.fps), .bit_depth = 0 });
                 }
-                if (s.screens.items.len > 0) try s.offerScreens(b);
+                if (accepted > 0) {
+                    try s.offerScreens(b);
+                } else if (failure == null) failure = .from("No requested display is shared");
             },
         }
         if ((req.op == .detect or req.op == .add or req.op == .close) and failure == null) s.refreshPointerLayout();

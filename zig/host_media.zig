@@ -146,7 +146,7 @@ pub const Media = struct {
             m.config.source = 1;
         } else if (m.config.source == 1) {
             const monitors = m.monitors orelse return error.NoScreenCast;
-            const grant = try monitors.source(m.display_index, m.stop_fd);
+            const grant = try monitors.source(m.display_index);
             std.log.info("display {d} uses PipeWire node {d}", .{ m.display_index, grant.node });
             m.config.node = grant.node;
             m.config.crop = grant.crop;
@@ -163,7 +163,12 @@ pub const Media = struct {
                     _ = std.c.close(m.config.remote);
                 };
                 if (gst) {
+                    const before = m.index;
                     if (capture.run(&m.config, m, desktopPoll, desktopFrame, &why)) return;
+                    if (m.config.source == 1 and m.index -% before >= m.config.fps) {
+                        std.log.warn("reopening display {d} PipeWire node {d}: {s}", .{ m.display_index, m.config.node, std.mem.sliceTo(&why, 0) });
+                        continue;
+                    }
                 } else {
                     switch (ffmpeg.desktop(&m.config, m, desktopPoll, desktopFrame, &last, &why)) {
                         0 => return,
@@ -171,7 +176,7 @@ pub const Media = struct {
                         else => {},
                     }
                 }
-                std.log.warn("desktop encoder: {s}", .{std.mem.sliceTo(&why, 0)});
+                std.log.warn("display {d} desktop encoder: {s}", .{ m.display_index, std.mem.sliceTo(&why, 0) });
                 if (!gst and m.config.backend != 3) {
                     m.config.backend = 3;
                     continue;

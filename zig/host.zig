@@ -205,12 +205,15 @@ fn process(conn: *Connection, sess: *Session) !void {
         buffer.items.len -= pos;
     }
 }
-fn serve(conn: *Connection, opts: *const Options, name: []const u8, id: []const u8, addr: ?dialing.Address, token: *u64, listen_fd: c_int) !void {
+const Monitors = @import("host_display.zig").Monitors;
+
+fn serve(conn: *Connection, opts: *const Options, name: []const u8, id: []const u8, addr: ?dialing.Address, token: *u64, listen_fd: c_int, monitors: ?*Monitors) !void {
     defer if (conn.fd >= 0) {
         _ = c.close(conn.fd);
     };
     defer if (conn.device) |*dev| usb.pico_usb_close(dev);
     var session = try Session.init(conn, opts, name, id);
+    session.monitors = monitors;
     defer session.deinit();
     try session.hello();
     while (true) {
@@ -255,6 +258,11 @@ pub fn run(opts: *const Options, wake: c_int) !void {
     defer if (fd >= 0) {
         _ = c.close(fd);
     };
+    var selection = Monitors{};
+    defer selection.close();
+    const wayland = opts.capture == .pipewire or (opts.capture == .auto and @import("host_media.zig").env("WAYLAND_DISPLAY").len != 0);
+    if (wayland) try selection.select(wake, opts.select_displays);
+    if (wait(wake, 0)) return;
     var pair: [2]c_int = undefined;
     if (c.socketpair(c.AF.UNIX, os.SOCK.DGRAM | os.SOCK.CLOEXEC | os.SOCK.NONBLOCK, 0, &pair) < 0) return error.Socket;
     defer {
@@ -304,6 +312,6 @@ pub fn run(opts: *const Options, wake: c_int) !void {
             if (conn.fd < 0) continue;
             token = 0;
         }
-        serve(&conn, opts, if (opts.name) |n| std.mem.span(n) else name, id, if (token != 0) outbound else null, &token, fd) catch |e| std.log.warn("session ended: {s}", .{@errorName(e)});
+        serve(&conn, opts, if (opts.name) |n| std.mem.span(n) else name, id, if (token != 0) outbound else null, &token, fd, if (wayland) &selection else null) catch |e| std.log.warn("session ended: {s}", .{@errorName(e)});
     }
 }

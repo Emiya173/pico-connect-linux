@@ -7,7 +7,6 @@ const portal = @import("input_capture.zig");
 const layout = @import("portal_layout.zig");
 const eis = @import("eis.zig");
 const reverse = @import("reverse_input.zig");
-const outputs = @import("outputs.zig");
 const events = @import("events.zig");
 const a = host.alloc;
 pub const Pch = struct {
@@ -15,6 +14,9 @@ pub const Pch = struct {
     peer: ?@import("portal_grant.zig").Device,
     channel: std.atomic.Value(u8),
     wake: c_int,
+    released: c_int,
+    releasing: bool = false,
+    finished: std.atomic.Value(bool) = .init(false),
     commands: [2]c_int,
     active: std.atomic.Value(bool) = .init(false),
     mutex: host.Mutex = .{},
@@ -23,9 +25,10 @@ pub const Pch = struct {
     where: ?layout.Crossing = null,
     last_release: i64 = -1000,
     displays: std.ArrayList(layout.Display) = .empty,
+    layout_changed: std.atomic.Value(bool) = .init(false),
     thread: std.Thread = undefined,
     input_thread: ?std.Thread = null,
-    pub fn start(conn: *host.Connection, ch: u8, peer: ?@import("portal_grant.zig").Device) !*Pch {
+    pub fn start(conn: *host.Connection, ch: u8, peer: ?@import("portal_grant.zig").Device, displays: []const layout.Display) !*Pch {
         const p = try a.create(Pch);
         errdefer a.destroy(p);
         var pair: [2]c_int = undefined;
@@ -33,8 +36,12 @@ pub const Pch = struct {
         errdefer for (pair) |fd| {
             _ = c.close(fd);
         };
-        p.* = .{ .conn = conn, .peer = peer, .channel = .init(ch), .wake = try host.eventfd(), .commands = pair };
+        const released = try host.eventfd();
+        errdefer _ = c.close(released);
+        p.* = .{ .released = released, .conn = conn, .peer = peer, .channel = .init(ch), .wake = try host.eventfd(), .commands = pair };
         errdefer _ = c.close(p.wake);
+        try p.displays.appendSlice(a, displays);
+        errdefer p.displays.deinit(a);
         p.thread = try std.Thread.spawn(.{}, run, .{p});
         return p;
     }
@@ -42,6 +49,7 @@ pub const Pch = struct {
         host.signal(p.wake);
         p.thread.join();
         _ = c.close(p.wake);
+        _ = c.close(p.released);
         for (p.commands) |fd| {
             _ = c.close(fd);
         }
@@ -49,6 +57,12 @@ pub const Pch = struct {
         a.destroy(p);
     }
     fn run(p: *Pch) void {
+        defer p.finished.store(true, .release);
+        defer {
+            p.mutex.lock();
+            p.clear();
+            p.mutex.unlock();
+        }
         defer if (p.input_thread) |t| {
             host.signal(p.wake);
             t.join();
@@ -56,10 +70,6 @@ pub const Pch = struct {
         portal.run(.all, p.wake, p.commands[1], p, post, p.peer) catch |err| {
             if (err != error.Cancelled) std.log.warn("InputCapture: {s}", .{@errorName(err)});
         };
-    }
-    fn display(ctx: *anyopaque, _: [*]const u8, _: usize, r: *const outputs.Record) callconv(.c) void {
-        const p: *Pch = @ptrCast(@alignCast(ctx));
-        p.displays.append(a, .{ .id = p.displays.items.len + 1, .rect = .{ .x = r.geometry.x, .y = r.geometry.y, .width = r.logical_width, .height = r.logical_height } }) catch {};
     }
     fn post(ctx: *anyopaque, ev: *const portal.Event) callconv(.c) void {
         const p: *Pch = @ptrCast(@alignCast(ctx));
@@ -71,42 +81,52 @@ pub const Pch = struct {
                     _ = c.close(ev.fd);
                     break :blk null;
                 };
-                p.refresh();
             },
             .activated => {
+                var stale: u64 = 0;
+                _ = c.read(p.released, @ptrCast(&stale), @sizeOf(u64));
+                p.releasing = false;
+                p.where = null;
                 p.activation = if (ev.has_id) ev.activation else null;
                 var hit: layout.Crossing = std.mem.zeroes(layout.Crossing);
                 hit.id = 1;
                 hit.x = if (ev.edge == .left) 0 else 1;
                 hit.y = 0.5;
                 if (ev.has_cursor and layout.crossing(p.displays.items.ptr, p.displays.items.len, ev.x, ev.y, &hit)) p.where = hit;
-                if (@import("capture.zig").millis() - p.last_release < 350) {
-                    p.command(false);
+                if (hit.id == 0 or @import("capture.zig").millis() - p.last_release < 350) {
+                    _ = p.command(false);
                     return;
                 }
+                std.log.info("desktop edge handed pointer to headset on display {d}", .{hit.id});
                 p.active.store(true, .release);
                 p.focus(true, hit.id, hit.x, hit.y);
             },
             .deactivated, .disabled, .zones => {
                 p.clear();
-                if (ev.kind == .zones) p.refresh();
-                if (ev.kind != .deactivated) p.command(true);
+                if (ev.kind == .zones) p.layout_changed.store(true, .release);
+                if (ev.kind != .deactivated) _ = p.command(true);
             },
             .armed => {
+                std.log.info("desktop edge input capture enabled", .{});
                 var b = Buffer{};
                 if (events.hostNotice(&.{ .op = .pch, .flag = true, .display = 0, .values = @splat(0), .text = .from(""), .number = 0 }, &b, Buffer.reserve)) p.send(&b);
             },
         }
     }
-    fn refresh(p: *Pch) void {
+    pub fn setDisplays(p: *Pch, displays: []const layout.Display) !void {
+        p.mutex.lock();
+        defer p.mutex.unlock();
+        try p.displays.ensureTotalCapacity(a, displays.len);
         p.displays.clearRetainingCapacity();
-        _ = outputs.readLayout(2, p, display);
+        p.displays.appendSliceAssumeCapacity(displays);
     }
-    fn command(p: *Pch, enable: bool) void {
+    fn command(p: *Pch, enable: bool) bool {
         const v = p.where;
-        _ = portal.postCommand(p.commands[0], enable, p.activation orelse 0, p.activation != null, if (v) |h| h.return_x else 0, if (v) |h| h.return_y else 0, v != null);
+        return portal.postCommand(p.commands[0], enable, p.activation orelse 0, p.activation != null, if (v) |h| h.return_x else 0, if (v) |h| h.return_y else 0, v != null) == 0;
     }
     fn clear(p: *Pch) void {
+        p.releasing = false;
+        defer host.signal(p.released);
         if (p.active.swap(false, .acq_rel)) {
             reverse.release(&p.state, p, emit);
             if (p.where) |hit| {
@@ -117,18 +137,27 @@ pub const Pch = struct {
             p.last_release = @import("capture.zig").millis();
         }
     }
-    pub fn giveBackTo(p: *Pch, target: @import("input.zig").Cursor, displays: []const layout.Display) void {
-        const id = std.fmt.parseInt(u64, target.display[0..target.length], 10) catch return;
-        p.mutex.lock();
-        defer p.mutex.unlock();
+    pub fn giveBackTo(p: *Pch, target: @import("input.zig").Cursor, displays: []const layout.Display, wait_for_release: bool) bool {
+        const id = std.fmt.parseInt(u64, target.display[0..target.length], 10) catch return false;
+        return p.giveBackAt(id, target.x, target.y, displays, wait_for_release);
+    }
+    pub fn giveBackAt(p: *Pch, id: u64, x: f32, y: f32, displays: []const layout.Display, wait_for_release: bool) bool {
+        if (id == 0) return false;
         for (displays) |monitor| {
             if (monitor.id != id) continue;
             var pos: [2]f64 = undefined;
-            if (!layout.returnPosition(&monitor.rect, target.x, target.y, &pos)) return;
-            p.where = .{ .id = id, .x = target.x, .y = target.y, .return_x = pos[0], .return_y = pos[1] };
-            p.releaseLocked();
-            return;
+            if (!layout.returnPosition(&monitor.rect, x, y, &pos)) return false;
+            p.mutex.lock();
+            if (p.active.load(.acquire) and !p.releasing) {
+                p.where = .{ .id = id, .x = x, .y = y, .return_x = pos[0], .return_y = pos[1] };
+                p.releaseLocked();
+            }
+            p.mutex.unlock();
+            if (!wait_for_release) return true;
+            if (p.active.load(.acquire)) _ = host.wait(p.released, 500);
+            return !p.active.load(.acquire);
         }
+        return false;
     }
     pub fn giveBack(p: *Pch) void {
         p.mutex.lock();
@@ -136,10 +165,12 @@ pub const Pch = struct {
         p.releaseLocked();
     }
     fn releaseLocked(p: *Pch) void {
-        if (p.active.load(.acquire)) p.command(false);
-        p.clear();
+        if (p.active.load(.acquire) and !p.releasing) {
+            p.releasing = p.command(false);
+        }
     }
     fn readInput(p: *Pch, fd: c_int) void {
+        defer host.signal(p.wake);
         var poll_fd: c_int = -1;
         const receiver = eis.init(fd, &poll_fd) orelse return;
         defer eis.destroy(receiver);
@@ -155,13 +186,12 @@ pub const Pch = struct {
                 p.mutex.lock();
                 defer p.mutex.unlock();
                 if (ev.kind == .connected) {
-                    p.command(true);
+                    _ = p.command(true);
                     continue;
                 }
-                if (!p.active.load(.acquire)) continue;
+                if (!p.active.load(.acquire) or p.releasing) continue;
                 if (reverse.update(&p.state, @fromBackingInt(@backingInt(ev.kind) - 1), ev.code, ev.down, ev.x, ev.y, p, emit)) {
-                    p.command(false);
-                    p.clear();
+                    p.releaseLocked();
                 }
             }
         }

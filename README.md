@@ -72,11 +72,13 @@ The shared-memory SteamVR path also encodes each eye in process. It matches enco
 
 The package includes the CLI, SteamVR driver, and Vulkan layer. Run `nix develop -c zig build` to compile all three with Zig. The CLI goes into `zig-out/bin/` and the two C++20 shared libraries go into `zig-out/lib/`. To build just the libraries, run `nix develop -c zig build drivers`.
 
-Zig handles the service handshake, desktop and SteamVR requests and replies, Wayland portals, and media pipelines. Zig also owns connection handling, capture workers and tracking state. On the first Wayland connection, select the monitors together. Portals that grant persistent access can restore the monitor selection and approved keyboard and mouse capture for the same headset. To choose again, disconnect and delete `$XDG_DATA_HOME/pico-connect-linux/grants/<headset>/screens` (the data directory defaults to `~/.local/share`). The adjacent `input` file stores the input capture grant. Each requested monitor has its own video stream. On Umbriel, adding a display from the headset creates a dedicated virtual output. The host captures it by name using wf-recorder and removes it when closed. Set `PICO_PRIMARY_OUTPUT=DP-1` to choose the primary connector. Other displays are positioned relative to it. Desktop and SteamVR streaming route speaker playback to the headset and restore local playback when the stream ends.
+Zig handles the service handshake, desktop and SteamVR requests and replies, Wayland portals, and media pipelines. Zig also owns connection handling, capture workers and tracking state. On Wayland, the host selects or restores shared monitors at startup before discovering headsets. The headset sees only the selected physical monitors. Reconnecting reuses that selection. To choose again, start the host with `--select-displays`. Portals that support persistent access can remember the selection across host restarts. Keyboard and mouse permissions remain per headset. Each requested monitor has its own video stream. On Umbriel, adding a display from the headset creates a dedicated virtual output. The host captures it by name using wf-recorder and removes it when closed. Set `PICO_PRIMARY_OUTPUT=DP-1` to choose the primary connector. Other displays are positioned relative to it. Desktop and SteamVR streaming route speaker playback to the headset and restore local playback when the stream ends.
+
+In Umbriel's input capture prompt, press **R** on the host's physical keyboard to remember the grant for this headset. Enter grants access for the current session. The host logs `remembered input permission` after saving the grant.
 
 ### Run the server
 
-For a wired headset, run `./result/bin/pico-connect-linux --usb-only`, then select this PC and open the desktop in PICO Connect on the headset.
+For encoded streaming over USB, run `./result/bin/pico-connect-linux --usb-only`, then select this PC and open the desktop in PICO Connect on the headset.
 
 ```bash
 # Install and register the SteamVR Direct-Mode driver
@@ -89,8 +91,8 @@ For a wired headset, run `./result/bin/pico-connect-linux --usb-only`, then sele
   --encoder auto \
   --vr-width 2592 --vr-height 2592 --vr-fps 90 --vr-bitrate 150000
 
-# Or start in lossless DP-VR Direct Mode (5176x2804@90Hz via Wayland DRM Lease / Vulkan; DP 1.4+DSC + USB)
-./result/bin/pico-connect-linux --dpvr --dpvr-clarity 3 --dpvr-rotation 0
+# Wired DP-VR uses the GPU DisplayPort for video and USB for tracking and control, with LAN connections disabled
+./result/bin/pico-connect-linux --dpvr-only
 
 # Unregister SteamVR driver
 ./result/bin/pico-connect-linux --unregister-steamvr

@@ -70,11 +70,13 @@ nix build
 
 软件包包含 CLI、SteamVR 驱动和 Vulkan 层。运行 `nix develop -c zig build` 即可用 Zig 编译三者。CLI 位于 `zig-out/bin/`，两个 C++20 动态库位于 `zig-out/lib/`。只编译动态库可运行 `nix develop -c zig build drivers`。
 
-Zig 负责服务握手、桌面与 SteamVR 请求应答、Wayland Portal 和媒体编解码路径。主程序、连接调度、采集任务和追踪状态均由 Zig 实现。首次在 Wayland 共享窗口选中需要的显示器。支持持久授权的桌面会为同一头显恢复屏幕选择及已允许的键鼠互联权限。要重新选择，请在断开串流后删除 `$XDG_DATA_HOME/pico-connect-linux/grants/<头显目录>/screens`，默认数据目录为 `~/.local/share`。对应的 `input` 文件用于键鼠授权。头显请求的每个显示器各用一路视频。在 Umbriel 上从头显添加屏幕时，主机会创建专用虚拟输出，用 wf-recorder 按输出名称采集，关闭该屏幕后自动移除。可用 `PICO_PRIMARY_OUTPUT=DP-1` 指定主屏，其他屏幕的位置相对于主屏。桌面或 SteamVR 串流时，系统播放设备切到头显，已有的扬声器播放流也会转移过去。断开后恢复本机输出。
+Zig 负责服务握手、桌面与 SteamVR 请求应答、Wayland Portal 和媒体编解码路径。主程序、连接调度、采集任务和追踪状态均由 Zig 实现。在 Wayland 上，宿主启动时先选择或恢复共享屏幕，随后才开始发现头显。头显只会看到所选的物理屏。重新连接会复用当前选择。下次启动时如需改选，运行 `pico-connect-linux --select-displays`。支持持久授权的桌面会记住所选屏幕。键鼠互联仍按头显单独授权。头显请求的每个显示器各用一路视频。在 Umbriel 上从头显添加屏幕时，主机会创建专用虚拟输出，用 wf-recorder 按输出名称采集，关闭该屏幕后自动移除。可用 `PICO_PRIMARY_OUTPUT=DP-1` 指定主屏，其他屏幕的位置相对于主屏。桌面或 SteamVR 串流时，系统播放设备切到头显，已有的扬声器播放流也会转移过去。断开后恢复本机输出。
+
+在 Umbriel 的输入授权窗口中，用宿主的物理键盘按 **R** 可以记住该头显的键鼠互联授权。按 Enter 只允许本次连接。终端显示 `remembered input permission` 表示授权已保存。
 
 ### 运行服务端
 
-通过 USB 连接头显时，可以用 `./result/bin/pico-connect-linux --usb-only` 仅启用有线头显传输，再在头显的 PICO Connect 中选择本机并打开桌面。
+使用普通 USB 编码串流时，可以用 `./result/bin/pico-connect-linux --usb-only` 仅启用有线头显传输，再在头显的 PICO Connect 中选择本机并打开桌面。
 
 ```bash
 # 一键安装并注册 SteamVR Direct-Mode 驱动
@@ -87,8 +89,8 @@ Zig 负责服务握手、桌面与 SteamVR 请求应答、Wayland Portal 和媒�
   --encoder auto \
   --vr-width 2592 --vr-height 2592 --vr-fps 90 --vr-bitrate 150000
 
-# 或启动无损 DP-VR 直连模式（Wayland DRM Lease / Vulkan 直出 5176×2804@90Hz，需 DP 1.4+DSC + USB）
-./result/bin/pico-connect-linux --dpvr --dpvr-clarity 3 --dpvr-rotation 0
+# 头显有线 DP 直连：显卡 DP 口传画面，USB 传追踪和控制，关闭局域网连接
+./result/bin/pico-connect-linux --dpvr-only
 
 # 取消注册 SteamVR 驱动
 ./result/bin/pico-connect-linux --unregister-steamvr

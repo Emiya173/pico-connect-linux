@@ -20,7 +20,7 @@ pub const Config = extern struct {
 
 fn pipeline(a: std.mem.Allocator, c: *const Config, input_size: ?[2]u32) ![:0]const u8 {
     const source = switch (c.source) {
-        1 => try std.fmt.allocPrint(a, "pipewiresrc fd={d} path={d} do-timestamp=true keepalive-time=16 max-buffers=2", .{ c.remote, c.node }),
+        1 => try std.fmt.allocPrint(a, "pipewiresrc fd={d} path={d} do-timestamp=true keepalive-time=16 " ++ pipewire_buffers, .{ c.remote, c.node }),
         7 => if (input_size == null) return error.MissingInputSize else try std.fmt.allocPrint(a, "fdsrc fd={d} blocksize=262144 ! rawvideoparse format=nv12 width={d} height={d} framerate={d}/1", .{ c.remote, input_size.?[0], input_size.?[1], c.fps }),
         2 => try std.fmt.allocPrint(a, "ximagesrc use-damage=false endx={d} endy={d}", .{ c.width - 1, c.height - 1 }),
         3 => try std.fmt.allocPrint(a, "videotestsrc is-live=true pattern=ball ! video/x-raw,width={d},height={d},framerate={d}/1", .{ c.width, c.height, c.fps }),
@@ -76,6 +76,9 @@ fn pipeline(a: std.mem.Allocator, c: *const Config, input_size: ?[2]u32) ![:0]co
 }
 
 pub const Poll = *const fn (*anyopaque) callconv(.c) u8;
+// The source retains its last frame for keepalive. Leave room for the producer
+// and encoder as well; the downstream leaky queue already bounds latency.
+pub const pipewire_buffers = "max-buffers=8";
 const Frame = *const fn (*anyopaque, [*]const u8, usize) callconv(.c) void;
 
 fn describe(out: []u8, err: [*c]gst.GError, fallback: []const u8) void {
@@ -149,7 +152,7 @@ pub fn runOutput(c: *const Config, input_size: ?[2]u32, ctx: *anyopaque, poll: P
     defer pipe.close();
     const sink = pipe.sink;
     const bus = pipe.bus;
-    const started = millis();
+    var last_frame = millis();
     var produced = false;
     var keyframe_at: ?i64 = null;
     var last_request: i64 = -1000;
@@ -174,8 +177,8 @@ pub fn runOutput(c: *const Config, input_size: ?[2]u32, ctx: *anyopaque, poll: P
                 describe(reason, null, "capture reached end of stream");
                 return false;
             }
-            if (!produced and now - started > 5000) {
-                describe(reason, null, "no encoded frame within five seconds");
+            if (now - last_frame > 5000) {
+                describe(reason, null, if (produced) "desktop encoder stopped producing frames" else "no encoded frame within five seconds");
                 return false;
             }
             continue;
@@ -196,6 +199,7 @@ pub fn runOutput(c: *const Config, input_size: ?[2]u32, ctx: *anyopaque, poll: P
             return false;
         };
         frame(ctx, map.data, map.size);
+        last_frame = millis();
         produced = true;
     }
 }

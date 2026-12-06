@@ -107,6 +107,7 @@
             runHook preInstall
             install -Dm755 zig-out/bin/pico-connect-linux "$out/bin/pico-connect-linux"
             mkdir -p "$out/share/pico-connect-linux"
+            cp -r zig-out/share/fish "$out/share/"
             install -m755 zig-out/lib/{driver_pico_linux,libpico_vulkan_layer}.so "$out/share/pico-connect-linux/"
             wrapProgram "$out/bin/pico-connect-linux" \
               --set PICO_CONNECT_DRIVER_DIR "$out/share/pico-connect-linux" \

@@ -376,7 +376,7 @@ fn pipewireSource(a: std.mem.Allocator, io: std.Io, cfg: *const capture.Config) 
         files[0] = .{ .handle = cfg.remote, .flags = .{ .nonblocking = false } };
         try args.append(a, try std.fmt.allocPrint(a, "fd={d}", .{cfg.remote}));
     }
-    try args.appendSlice(a, &.{ try std.fmt.allocPrint(a, "path={d}", .{cfg.node}), "do-timestamp=true", "keepalive-time=16", "max-buffers=2", "!", "queue", "max-size-buffers=2", "leaky=downstream" });
+    try args.appendSlice(a, &.{ try std.fmt.allocPrint(a, "path={d}", .{cfg.node}), "do-timestamp=true", "keepalive-time=16", capture.pipewire_buffers, "!", "queue", "max-size-buffers=2", "leaky=downstream" });
     if (!std.mem.eql(i32, &cfg.crop, &.{ 0, 0, 0, 0 })) {
         try args.appendSlice(a, &.{ "!", "videocrop" });
         for ([_][]const u8{ "left", "top", "right", "bottom" }, cfg.crop) |key, val| try args.append(a, try std.fmt.allocPrint(a, "{s}={d}", .{ key, val }));
@@ -389,9 +389,11 @@ const Desktop = struct {
     ctx: *anyopaque,
     frame: Frame,
     produced: bool = false,
+    last_frame: i64,
     fn emit(d: *Desktop, data: []const u8) !void {
         d.frame(d.ctx, data.ptr, data.len);
         d.produced = true;
+        d.last_frame = capture.millis();
     }
 };
 fn desktopChild(a: std.mem.Allocator, io: std.Io, cfg: *const capture.Config, d: *Desktop, control: capture.Poll, last: *i64, reason: *[512]u8) !Done {
@@ -406,7 +408,6 @@ fn desktopChild(a: std.mem.Allocator, io: std.Io, cfg: *const capture.Config, d:
     var units: Units = .{ .a = std.heap.c_allocator, .codec = @intCast(cfg.codec) };
     defer units.bytes.deinit(units.a);
     var errfd = encoder.stderr.?.handle;
-    const start = capture.millis();
     while (true) {
         const now = capture.millis();
         switch (control(d.ctx)) {
@@ -417,7 +418,7 @@ fn desktopChild(a: std.mem.Allocator, io: std.Io, cfg: *const capture.Config, d:
             },
             else => {},
         }
-        if (!d.produced and now - start > 5000) return error.NoEncodedFrames;
+        if (now - d.last_frame > 5000) return error.NoEncodedFrames;
         var fds = [_]c.pollfd{ .{ .fd = encoder.stdout.?.handle, .events = linux.POLL.IN, .revents = 0 }, .{ .fd = errfd, .events = linux.POLL.IN, .revents = 0 } };
         const ready = c.poll(&fds, fds.len, 20);
         if (ready < 0) {
@@ -438,7 +439,7 @@ pub fn desktop(cfg: *const capture.Config, ctx: *anyopaque, control: capture.Pol
     defer arena.deinit();
     var threaded = std.Io.Threaded.init(std.heap.c_allocator, .{ .environ = .{ .block = .{ .slice = std.mem.span(std.c.environ) } } });
     defer threaded.deinit();
-    var d: Desktop = .{ .ctx = ctx, .frame = frame };
+    var d: Desktop = .{ .ctx = ctx, .frame = frame, .last_frame = capture.millis() };
     const result = desktopChild(arena.allocator(), threaded.io(), cfg, &d, control, last, reason) catch |err| {
         if (reason[0] == 0) setReason(reason, @errorName(err));
         return if (d.produced) 3 else 2;

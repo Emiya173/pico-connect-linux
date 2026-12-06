@@ -10,18 +10,18 @@ pub fn device(id: []const u8) ?Device {
 }
 
 pub const Grant = struct {
-    peer: ?Device,
+    peer: ?Device = null,
     kind: enum { screens, input },
 
     fn path(g: Grant, mem: std.mem.Allocator) ![]u8 {
-        const key = g.peer orelse return error.UnknownHeadset;
-        const suffix = std.fmt.bytesToHex(key, .lower);
+        const hex = if (g.peer) |key| std.fmt.bytesToHex(key, .lower) else undefined;
+        const suffix: []const u8 = if (g.kind == .screens) "host" else if (g.peer != null) &hex else return error.UnknownHeadset;
         if (std.c.getenv("XDG_DATA_HOME")) |dir| {
             if (std.fs.path.isAbsolute(std.mem.span(dir)))
-                return std.fs.path.join(mem, &.{ std.mem.span(dir), "pico-connect-linux", "grants", &suffix, @tagName(g.kind) });
+                return std.fs.path.join(mem, &.{ std.mem.span(dir), "pico-connect-linux", "grants", suffix, @tagName(g.kind) });
         }
         const home = std.c.getenv("HOME") orelse return error.NoHome;
-        return std.fs.path.join(mem, &.{ std.mem.span(home), ".local/share/pico-connect-linux/grants", &suffix, @tagName(g.kind) });
+        return std.fs.path.join(mem, &.{ std.mem.span(home), ".local/share/pico-connect-linux/grants", suffix, @tagName(g.kind) });
     }
 
     pub fn load(g: Grant, mem: std.mem.Allocator) ?[:0]const u8 {
@@ -36,12 +36,12 @@ pub const Grant = struct {
     }
 
     pub fn save(g: Grant, token: [*:0]const u8) void {
-        if (g.peer == null or token[0] == 0) return;
+        if ((g.kind == .input and g.peer == null) or token[0] == 0) return;
         g.write(std.mem.span(token)) catch |err| {
             std.log.warn("could not remember {s} permission: {s}", .{ @tagName(g.kind), @errorName(err) });
             return;
         };
-        std.log.info("remembered {s} permission for this headset", .{@tagName(g.kind)});
+        std.log.info("remembered {s} permission", .{@tagName(g.kind)});
     }
 
     fn write(g: Grant, token: []const u8) !void {

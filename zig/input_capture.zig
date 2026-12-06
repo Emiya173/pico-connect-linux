@@ -62,17 +62,22 @@ fn create(b: bus.Bus, cancel: c_int, peer: ?@import("portal_grant.zig").Device) 
         const grant: @import("portal_grant.zig").Grant = .{ .peer = peer, .kind = .input };
         const restore = grant.load(alloc);
         defer if (restore) |r| alloc.free(r);
+        if (peer == null) std.log.warn("input permission is session-only: headset has no device ID", .{});
+        if (restore != null) std.log.info("restoring input permission for this headset", .{});
         if (peer != null) try bus.option(start, "persist_mode", 'u', &@as(u32, 2));
         if (restore) |r| try bus.option(start, "restore_token", 's', r.ptr);
         try bus.end(start);
         const response = try bus.request(b, start, "pico_start", cancel);
         defer _ = s.sd_bus_message_unref(response);
+        var remembered = false;
         while (try bus.nextEntry(response)) |key| {
             if (bus.equal(key, "restore_token")) {
                 grant.save(try bus.propString(response, 's'));
+                remembered = true;
             } else try bus.check(s.sd_bus_message_skip(response, "v"));
             try bus.leave(response);
         }
+        if (peer != null and !remembered) std.log.info("input permission granted for this session only; select the portal's remember option for future connections", .{});
     }
     return alloc.dupeSentinel(u8, std.mem.span(path), 0);
 }

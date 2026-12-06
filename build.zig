@@ -45,6 +45,7 @@ pub fn build(b: *std.Build) void {
     root.linkSystemLibrary("avahi-common", .{});
     const exe = b.addExecutable(.{ .name = "pico-connect-linux", .root_module = root });
     b.installArtifact(exe);
+    b.installFile("completions/pico-connect-linux.fish", "share/fish/vendor_completions.d/pico-connect-linux.fish");
     const binary = exe.getEmittedBin();
 
     const drivers = b.step("drivers", "Build the SteamVR driver and Vulkan capture layer");

@@ -16,14 +16,13 @@ pub fn command(args: []const []const u8) !void {
 const Selection = struct {
     alloc: std.mem.Allocator,
     physical_only: bool = false,
-    peer: ?grants.Device = null,
+    records: std.ArrayList(outputs.Record) = .empty,
     monitors: std.ArrayList(layout.Monitor) = .empty,
     rects: std.ArrayList(layout.Rect) = .empty,
     grants: std.ArrayList(layout.Grant) = .empty,
     failed: bool = false,
-    fn remember(ctx: *anyopaque, value: [*:0]const u8) callconv(.c) void {
-        const self: *Selection = @ptrCast(@alignCast(ctx));
-        (grants.Grant{ .peer = self.peer, .kind = .screens }).save(value);
+    fn remember(_: *anyopaque, value: [*:0]const u8) callconv(.c) void {
+        (grants.Grant{ .kind = .screens }).save(value);
     }
     fn collect(ctx: *anyopaque, n: [*]const u8, len: usize, r: *const outputs.Record) callconv(.c) void {
         const self: *Selection = @ptrCast(@alignCast(ctx));
@@ -33,6 +32,10 @@ const Selection = struct {
             return;
         };
         if (self.physical_only and r.managed) return;
+        self.records.append(self.alloc, r.*) catch {
+            self.failed = true;
+            return;
+        };
         const name = self.alloc.dupe(u8, n[0..len]) catch {
             self.failed = true;
             return;
@@ -59,62 +62,52 @@ const Selection = struct {
 fn token(_: *anyopaque, _: [*:0]const u8) callconv(.c) void {}
 const host = @import("host.zig");
 
-// A desktop session makes one multiselect request. Each encoder opens its own
-// PipeWire connection to the granted node through the same portal session.
+// The host owns one portal session across headset reconnects. Encoders borrow
+// its PipeWire nodes and only run while a headset requests the selected output.
 pub const Monitors = struct {
-    peer: ?grants.Device,
-    cancel: c_int,
-    ready: c_int,
-    thread: std.Thread = undefined,
+    arena: std.heap.ArenaAllocator = .init(a),
     bus_lock: host.Mutex = .{},
     session: ?*portal.Session = null,
-    sources: []layout.Source = &.{},
-    published: std.atomic.Value(bool) = .init(false),
+    selected: std.ArrayList(Entry) = .empty,
+    primary: usize = 0,
+    origin: [2]f64 = .{ 0, 0 },
 
-    pub fn start(peer: ?grants.Device) !*Monitors {
-        const self = try a.create(Monitors);
-        errdefer a.destroy(self);
-        const cancel = try host.eventfd();
-        errdefer _ = std.c.close(cancel);
-        const ready = try host.eventfd();
-        errdefer _ = std.c.close(ready);
-        self.* = .{ .cancel = cancel, .ready = ready, .peer = peer };
-        self.thread = try std.Thread.spawn(.{}, select, .{self});
-        return self;
-    }
-    fn select(self: *Monitors) void {
-        defer {
-            self.published.store(true, .release);
-            host.signal(self.ready);
-        }
-        var arena = std.heap.ArenaAllocator.init(a);
-        defer arena.deinit();
-        var sel: Selection = .{ .alloc = arena.allocator(), .physical_only = true, .peer = self.peer };
+    const Entry = struct { id: usize, name: []const u8, source: layout.Source };
+
+    pub fn select(self: *Monitors, wake: c_int, choose_again: bool) !void {
+        const mem = self.arena.allocator();
+        var sel: Selection = .{ .alloc = mem, .physical_only = true };
         _ = outputs.readLayout(2, &sel, Selection.collect);
-        if (sel.failed or sel.monitors.items.len == 0) return;
+        if (sel.failed) return error.OutOfMemory;
+        if (sel.monitors.items.len == 0) return;
+        const grant: grants.Grant = .{ .kind = .screens };
+        const restore = if (choose_again) null else grant.load(mem);
         var why: [*:0]const u8 = "";
-        const grant: grants.Grant = .{ .peer = self.peer, .kind = .screens };
-        const restore = grant.load(arena.allocator());
-        self.session = portal.open(1, true, if (restore) |r| r.ptr else null, self.cancel, &sel, Selection.stream, Selection.remember, &why) orelse {
-            std.log.warn("ScreenCast: {s}", .{why});
+        std.log.info("selecting shared displays on the host", .{});
+        self.session = portal.open(1, true, if (restore) |r| r.ptr else null, wake, &sel, Selection.stream, Selection.remember, &why) orelse {
+            std.log.warn("ScreenCast: {s}; no physical displays shared", .{why});
             return;
         };
-        if (sel.failed) return;
-        self.sources = a.alloc(layout.Source, sel.monitors.items.len) catch return;
-        layout.map(sel.monitors.items.ptr, self.sources.len, sel.rects.items.ptr, sel.rects.items.len, sel.grants.items.ptr, sel.grants.items.len, self.sources.ptr);
-        std.log.info("ScreenCast granted {d} source(s) in one desktop session", .{sel.grants.items.len});
-    }
-    pub fn source(self: *Monitors, index: usize, stop: c_int) !layout.Source {
-        var fds = [_]std.c.pollfd{ .{ .fd = stop, .events = std.c.POLL.IN }, .{ .fd = self.ready, .events = std.c.POLL.IN } };
-        while (!self.published.load(.acquire)) {
-            const ret = std.c.poll(&fds, 2, -1);
-            if (ret < 0 and std.c.errno(ret) != .INTR) return error.Poll;
-            if (fds[0].revents != 0) return error.Cancelled;
+        if (sel.failed) return error.OutOfMemory;
+        const sources = try mem.alloc(layout.Source, sel.monitors.items.len);
+        layout.map(sel.monitors.items.ptr, sources.len, sel.rects.items.ptr, sel.rects.items.len, sel.grants.items.ptr, sel.grants.items.len, sources.ptr);
+        for (sources, sel.monitors.items, sel.records.items, 1..) |src, monitor, record, id| {
+            if (src.status != .direct and src.status != .cropped) continue;
+            try self.selected.append(mem, .{ .id = id, .name = monitor.name.ptr[0..monitor.name.len], .source = src });
+            if (self.primary == 0 or record.geometry.primary) {
+                self.primary = id;
+                self.origin = .{ record.origin_x, record.origin_y };
+            }
         }
-        if (index == 0 or index > self.sources.len) return error.NoGrantedDisplay;
-        const grant = self.sources[index - 1];
-        if (grant.status != .direct and grant.status != .cropped) return error.RequestedMonitorNotGranted;
-        return grant;
+        std.log.info("sharing {d} physical display(s)", .{self.selected.items.len});
+    }
+    pub fn idFor(self: *const Monitors, name: []const u8) ?usize {
+        for (self.selected.items) |entry| if (std.mem.eql(u8, entry.name, name)) return entry.id;
+        return null;
+    }
+    pub fn source(self: *const Monitors, id: usize) !layout.Source {
+        for (self.selected.items) |entry| if (entry.id == id) return entry.source;
+        return error.RequestedMonitorNotGranted;
     }
     pub fn remote(self: *Monitors) c_int {
         self.bus_lock.lock();
@@ -122,13 +115,8 @@ pub const Monitors = struct {
         return portal.remote(self.session orelse return -1);
     }
     pub fn close(self: *Monitors) void {
-        host.signal(self.cancel);
-        self.thread.join();
         if (self.session) |session| portal.destroy(session);
-        a.free(self.sources);
-        _ = std.c.close(self.ready);
-        _ = std.c.close(self.cancel);
-        a.destroy(self);
+        self.arena.deinit();
     }
 };
 pub const Virtual = struct {

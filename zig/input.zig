@@ -124,10 +124,11 @@ pub fn dispatch(fd: c_int, kind: u8, data: []const u8, displays: []const Display
     switch (kind) {
         0 => {
             const ev = try m.decode(s.@"ps_rpc.pico_connect.MotionEvent", a, data);
-            if (ev.action_event == 10) return; // An exit carries the old display coordinate.
+            if (ev.action_event == 7 or ev.action_event == 9 or ev.action_event == 10) return;
             b.onDisplay(displays, ev.display_id, ev.normalized_x, ev.normalized_y);
             switch (ev.action_event) {
-                0, 1 => b.add(u.EV_KEY, u.BTN_LEFT, @intFromBool(ev.action_event == 0)),
+                0, 11 => b.add(u.EV_KEY, u.BTN_LEFT, 1),
+                1, 3, 12 => b.add(u.EV_KEY, u.BTN_LEFT, 0),
                 8 => if (ev.axis_value != 0) b.add(u.EV_REL, u.REL_WHEEL, ev.axis_value),
                 else => {},
             }
@@ -135,10 +136,15 @@ pub fn dispatch(fd: c_int, kind: u8, data: []const u8, displays: []const Display
         },
         1 => {
             const ev = try m.decode(s.@"ps_rpc.pico_connect.MultiMotionEvent", a, data);
-            if (ev.pointers.items.len == 0) return;
-            const p = ev.pointers.items[0];
-            if (@backingInt(ev.action_masked) == 10) return;
-            b.onDisplay(displays, ev.display_id, p.x_norm, p.y_norm);
+            if (ev.pointers.items.len == 0 and ev.action_masked != .kMultiMotionActionUp and ev.action_masked != .kMultiMotionActionButtonRelease and ev.action_masked != .kMultiMotionActionCancel) return;
+            switch (ev.action_masked) {
+                .kMultiMotionActionHoverMove, .kMultiMotionActionHoverEnter, .kMultiMotionActionHoverExit => return,
+                else => {},
+            }
+            if (ev.pointers.items.len > 0) {
+                const p = ev.pointers.items[0];
+                b.onDisplay(displays, ev.display_id, p.x_norm, p.y_norm);
+            }
             switch (ev.action_masked) {
                 .kMultiMotionActionDown, .kMultiMotionActionButtonPress => b.add(u.EV_KEY, switch (ev.buttons orelse 1) {
                     2 => u.BTN_RIGHT,
@@ -153,6 +159,7 @@ pub fn dispatch(fd: c_int, kind: u8, data: []const u8, displays: []const Display
         2 => {
             const ev = try m.decode(s.@"ps_rpc.pico_connect.MultipleTouchEvent", a, data);
             for (ev.events.items) |touch| {
+                if (touch.event_type == .kTouchEventTypeHover or touch.event_type == .kTouchEventTypeUndef) continue;
                 b.onDisplay(displays, ev.display_id, touch.pos_x, touch.pos_y);
                 switch (touch.event_type) {
                     .kTouchEventTypeDown, .kTouchEventTypeUp => b.add(u.EV_KEY, u.BTN_LEFT, @intFromBool(touch.event_type == .kTouchEventTypeDown)),
@@ -170,11 +177,14 @@ pub fn dispatch(fd: c_int, kind: u8, data: []const u8, displays: []const Display
                     }
                 }
                 if (ev.absolute) |abs| b.absolute(abs.x, abs.y);
-                if (ev.keycode > 0) b.add(u.EV_KEY, switch (ev.keycode) {
+                const button: ?u16 = switch (ev.keycode) {
+                    0 => if (ev.relative == null and ev.absolute == null) u.BTN_LEFT else null,
+                    1, u.BTN_LEFT => u.BTN_LEFT,
                     2, u.BTN_RIGHT => u.BTN_RIGHT,
                     3, u.BTN_MIDDLE => u.BTN_MIDDLE,
-                    else => u.BTN_LEFT,
-                }, @intFromBool(ev.down));
+                    else => null,
+                };
+                if (button) |code| b.add(u.EV_KEY, code, @intFromBool(ev.down));
             } else if (keycode(ev.type, ev.keycode)) |code| {
                 b.add(u.EV_KEY, code, @intFromBool(ev.down));
             } else return;
@@ -210,13 +220,46 @@ pub fn handoverMotion(state: *Handover, bytes: [*]const u8, length: usize, out: 
         state.left_display = true;
         return false;
     }
-    if (ev.action_event != 9 and ev.action_event != 7) return false;
+    if (!state.left_display or (ev.action_event != 9 and ev.action_event != 7)) return false;
     const x = ev.normalized_x;
     const y = ev.normalized_y;
-    if (!std.math.isFinite(x) or !std.math.isFinite(y) or monotonicMs() < state.ready_ms) return false;
-    if (!state.left_display and !(x > 0.03 and x < 0.97 and y > 0.03 and y < 0.97)) return false;
+    if (!std.math.isFinite(x) or !std.math.isFinite(y)) return false;
+    if (monotonicMs() < state.ready_ms) return false;
     out.* = .{ .display = ev.display_id.ptr, .length = ev.display_id.len, .x = x, .y = y };
     return true;
+}
+
+// Only a press targeting a streamed desktop can take focus away from the headset.
+pub fn desktopPress(kind: u8, bytes: []const u8, arena: std.mem.Allocator) !?Cursor {
+    var id: []const u8 = undefined;
+    var x: f32 = undefined;
+    var y: f32 = undefined;
+    switch (kind) {
+        0 => {
+            const ev = try m.decode(s.@"ps_rpc.pico_connect.MotionEvent", arena, bytes);
+            if (ev.action_event != 0 and ev.action_event != 11) return null;
+            id, x, y = .{ ev.display_id, ev.normalized_x, ev.normalized_y };
+        },
+        1 => {
+            const ev = try m.decode(s.@"ps_rpc.pico_connect.MultiMotionEvent", arena, bytes);
+            if (ev.action_masked != .kMultiMotionActionDown and ev.action_masked != .kMultiMotionActionButtonPress) return null;
+            if (ev.pointers.items.len == 0) return null;
+            const p = ev.pointers.items[0];
+            id, x, y = .{ ev.display_id, p.x_norm, p.y_norm };
+        },
+        2 => {
+            const ev = try m.decode(s.@"ps_rpc.pico_connect.MultipleTouchEvent", arena, bytes);
+            for (ev.events.items) |touch| {
+                if (touch.event_type == .kTouchEventTypeDown) {
+                    id, x, y = .{ ev.display_id, touch.pos_x, touch.pos_y };
+                    break;
+                }
+            } else return null;
+        },
+        else => return null,
+    }
+    if (id.len == 0 or !std.math.isFinite(x) or !std.math.isFinite(y)) return null;
+    return .{ .display = id.ptr, .length = id.len, .x = x, .y = y };
 }
 
 const events = @import("events.zig");
@@ -264,4 +307,41 @@ pub fn peerHandover(state: *Handover, name: View, data: View, effect: *PchEffect
         },
     }
     return 1;
+}
+
+test "desktop hover handoff and native pointer buttons" {
+    var state = Handover{ .ready_ms = 0, .active = true, .left_display = false };
+    var buf: [128]u8 = undefined;
+    var out: Cursor = undefined;
+    var ev = s.@"ps_rpc.pico_connect.MotionEvent"{ .action_event = 7, .display_id = "2", .normalized_x = 0.5, .normalized_y = 0.5 };
+    for ([_]i32{ 7, 9, 10, 7 }, [_]bool{ false, false, false, true }) |action, expected| {
+        ev.action_event = action;
+        var w = std.Io.Writer.fixed(&buf);
+        try m.encode(&w, &ev);
+        try std.testing.expectEqual(expected, handoverMotion(&state, buf[0..].ptr, w.end, &out));
+    }
+    ev.action_event = 11;
+    var w = std.Io.Writer.fixed(&buf);
+    try m.encode(&w, &ev);
+    const target = (try desktopPress(0, w.buffered(), std.testing.allocator)).?;
+    try std.testing.expectEqualStrings("2", target.display[0..target.length]);
+    var fds: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe2(&fds, .{}));
+    defer for (fds) |fd| {
+        _ = std.c.close(fd);
+    };
+    for ([_]i32{ 11, 12 }, [_]i32{ 1, 0 }) |action, expected| {
+        ev.action_event = 7;
+        w = std.Io.Writer.fixed(&buf);
+        try m.encode(&w, &ev);
+        try dispatch(fds[1], 0, w.buffered(), &.{});
+        ev.action_event = action;
+        w = std.Io.Writer.fixed(&buf);
+        try m.encode(&w, &ev);
+        try dispatch(fds[1], 0, w.buffered(), &.{});
+        var emitted: [4]u.struct_input_event = undefined;
+        try std.testing.expectEqual(@as(isize, @sizeOf(@TypeOf(emitted))), std.c.read(fds[0], @ptrCast(&emitted), @sizeOf(@TypeOf(emitted))));
+        try std.testing.expect(emitted[2].type == u.EV_KEY and emitted[2].code == u.BTN_LEFT and emitted[2].value == expected);
+        try std.testing.expect(emitted[3].type == u.EV_SYN);
+    }
 }

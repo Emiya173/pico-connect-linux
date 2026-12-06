@@ -10,6 +10,7 @@ const help =
     \\  --codec <value>  Video codec (default H.265 / HEVC for sharp high-resolution VR & Desktop)
     \\  --encoder <value>  Hardware/software encoder backend
     \\  --capture <value>  Desktop capture backend
+    \\  --select-displays  Choose Wayland displays at host startup even if a previous selection is saved
     \\  --package <value>  Video packetization mode
     \\  --desktop-fps <value>  Desktop target FPS
     \\  --desktop-bitrate <value>  Desktop target bitrate (kbps)
@@ -33,6 +34,7 @@ const help =
     \\  --face-mode <value>  PICO Face Tracking mode (1=Face52, 2=HybridFace+Lips+Eye, 4=Face+Lips, 8=LipsOnly)
     \\  --no-eye-tracking  Disable PICO Eye Tracking
     \\  --no-hand-tracking  Disable PICO Hand Tracking passthrough (enabled by default for Space Pro / controller-less mode)
+    \\  --dpvr-only  Wired DP-VR: DisplayPort video and USB tracking/control, with LAN connections disabled
     \\  --dpvr  Enable lossless DisplayPort Direct Mode (DP-VR: 5176x2804@90Hz via Vulkan DRM Lease, no video encoding)
     \\  --dpvr-clarity <value>  DP-VR clarity mode (1 = 2800x2588, 2 = 4200x3882 AADT, 3 = 5600x5176 ET-AADT)
     \\  --dpvr-rotation <value>  DP-VR eye panel rotation inside 5176x2800 frame (0 = 90 CW, 1 = 90 CCW, 2 = 0 deg, 3 = 180 deg)
@@ -111,6 +113,12 @@ fn setOption(opts: *Options, args: []const [*:0]const u8, i: *usize) !void {
     const arg = std.mem.span(args[i.*]);
     const separator = std.mem.findScalar(u8, arg, '=');
     const key = arg[0 .. separator orelse arg.len];
+    if (std.mem.eql(u8, key, "--dpvr-only")) {
+        if (separator != null) return error.UnexpectedValue;
+        opts.dpvr = true;
+        opts.usb_only = true;
+        return;
+    }
     const fields = @typeInfo(Options).@"struct";
     inline for (fields.field_names, fields.field_types) |name, T| {
         if (std.mem.eql(u8, key, "--" ++ flagName(name))) {
@@ -158,7 +166,7 @@ fn cli(argc: c_int, argv: [*]const [*:0]const u8) callconv(.c) c_int {
     }
     if (list_displays) return @import("outputs.zig").list(print);
     if (options.usb_only and (options.no_usb or options.connect != null)) {
-        print(2, "--usb-only conflicts with --no-usb and --connect\n");
+        print(2, "Wired-only mode (--usb-only or --dpvr-only) conflicts with --no-usb and --connect\n");
         return 2;
     }
     if (options.install_steamvr or options.unregister_steamvr) {

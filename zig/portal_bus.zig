@@ -160,7 +160,11 @@ pub fn request(bus: Bus, msg: Msg, token: Word, cancel: c_int) !Msg {
     errdefer _ = s.sd_bus_message_unref(response);
     var code: u32 = undefined;
     try get(response, 'u', &code);
-    if (code != 0) return error.ChooserRejected;
+    if (code != 0) {
+        const member = s.sd_bus_message_get_member(msg);
+        std.log.warn("portal {s} returned response {d}", .{ if (member != null) std.mem.span(member) else "request", code });
+        return if (code == 1) error.ChooserRejected else error.PortalRequestFailed;
+    }
     try enter(response, 'a', "{sv}");
     return response;
 }
